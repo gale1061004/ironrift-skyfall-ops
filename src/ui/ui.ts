@@ -806,7 +806,7 @@ export class Ui {
         <div class="menu row-end"><button class="btn" data-k="lobbyBack" type="button"><span>뒤로</span></button></div>
       </div>`)
     n.querySelectorAll<HTMLElement>('[data-k]').forEach(e => (this.E[`lobby-${e.dataset.k}`] = e))
-    ;(this.E['lobby-createRoom'] as HTMLButtonElement).addEventListener('click', () => this.actions.openMultiplayer?.())
+    ;(this.E['lobby-createRoom'] as HTMLButtonElement).addEventListener('click', () => this.actions.adminAction?.('__create_room__'))
     ;(this.E['lobby-joinRoom'] as HTMLButtonElement).addEventListener('click', () => {
       const code = ((this.E['lobby-roomCode'] as HTMLInputElement).value || '').trim().toUpperCase()
       if (code) this.actions.adminAction?.('__join_room__', { code })

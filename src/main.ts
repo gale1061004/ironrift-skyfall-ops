@@ -60,6 +60,13 @@ async function boot(): Promise<void> {
     if (net?.admin) ui.setAdminStatus(`관리자 로그인됨 · 방 ${rs.code} · ${seats.filter(s => s.connected).length}명 접속`)
   }
   const handleAdminIntent = (action: string, payload: Record<string, unknown> = {}) => {
+    if (action === '__create_room__') {
+      if (!net) net = makeNet()
+      net.setOpts({ name: myName, color: myColor, playerId, adminToken })
+      ui.setLobbyStatus('새 방 만드는 중…')
+      void net.createRoom()
+      return
+    }
     if (action === '__join_room__') {
       const code = String(payload.code || '').toUpperCase()
       if (!code) return
@@ -227,7 +234,11 @@ async function boot(): Promise<void> {
           ui.events.message(code === 'not_configured' ? '멀티플레이 서버 미설정' : `오류: ${code}`, 'warn')
         },
         onConnection: connected => {
-          if (!connected) ui.setLobbyStatus('연결 끊김 — 재연결 시도 중…')
+          if (connected) {
+            ui.setLobbyStatus(c.room ? `서버 연결됨 · 방 ${c.room} 참가 중` : '서버 연결됨 — 방 배정 대기 중…')
+          } else {
+            ui.setLobbyStatus('연결 끊김 — 재연결 시도 중…')
+          }
         },
       },
       { name: myName, color: myColor, playerId, adminToken },
@@ -295,8 +306,12 @@ async function boot(): Promise<void> {
       ui.push('lobby')
       if (!net) net = makeNet()
       if (game) net.attachGame(game)
-      if (!net.connected) void net.connect(urlRoom)
-      else ui.setLobbyStatus(`방 ${net.room} 참가 중`)
+      if (!net.connected) {
+        ui.setLobbyStatus('서버 연결 중…')
+        void net.connect(urlRoom)
+      } else {
+        ui.setLobbyStatus(`서버 연결됨 · 방 ${net.room} 참가 중`)
+      }
     },
     chatSend: text => {
       if (net?.connected) net.sendChat(text)

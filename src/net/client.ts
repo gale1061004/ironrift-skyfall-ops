@@ -130,6 +130,17 @@ export class NetClient {
     return this.open(url.toString(), roomCode)
   }
 
+  /** Leave any current room and join a brand-new one (server assigns the code). */
+  async createRoom(): Promise<boolean> {
+    this.room = ''
+    this.seatId = ''
+    this.resumeToken = ''
+    this.isHost = false
+    this.admin = false
+    this.state = null
+    return this.connect('')
+  }
+
   private open(url: string, roomCode: string): boolean {
     this.closeSocketOnly()
     let ws: WebSocket
