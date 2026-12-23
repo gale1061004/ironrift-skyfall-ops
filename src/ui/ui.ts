@@ -19,7 +19,6 @@ export type UiActions = {
   // Warzone / multiplayer / admin hooks (wired in main.ts).
   playWarzone?(mode: 'single' | 'ai' | 'multi'): void
   openMultiplayer?(): void
-  openAdmin?(): void
   chatSend?(text: string): void
   chatOpen?(open: boolean): void
   adminAction?(action: string, payload?: Record<string, unknown>): void
@@ -72,6 +71,7 @@ const SHARD_COL: Record<ShardKind, string> = { health: '#5cff8a', armor: '#58c8f
 
 export class Ui {
   screen: Screen = 'boot'
+  readonly adminEnabled: boolean
   private readonly root: HTMLElement
   private readonly screens = new Map<Screen, HTMLElement>()
   private stack: Screen[] = []
@@ -100,11 +100,14 @@ export class Ui {
 
   constructor(private readonly t: I18n, private readonly save: SaveStore, private readonly audio: Audio, private readonly actions: UiActions) {
     this.root = document.getElementById('ui')!
+    // Admin UI exists ONLY on the /admin path. On the normal game path the
+    // admin screen node is never created, so no login page can appear there.
+    this.adminEnabled = location.pathname.replace(/\/$/, '') === '/admin'
     this.buildBoot()
     this.buildTitle()
     this.buildHud()
     this.buildLobby()
-    this.buildAdmin()
+    if (this.adminEnabled) this.buildAdmin()
     this.buildPause()
     this.buildSettings()
     this.buildControls()
@@ -142,10 +145,12 @@ export class Ui {
   }
 
   show(screen: Screen): void {
+    if (screen === 'admin' && !this.adminEnabled) return
     this.stack = []
     this.swap(screen)
   }
   push(screen: Screen): void {
+    if (screen === 'admin' && !this.adminEnabled) return
     this.stack.push(this.screen)
     this.swap(screen)
   }

@@ -298,10 +298,6 @@ async function boot(): Promise<void> {
       if (!net.connected) void net.connect(urlRoom)
       else ui.setLobbyStatus(`방 ${net.room} 참가 중`)
     },
-    openAdmin: () => {
-      ui.push('admin')
-      if (adminToken) ui.setAdminStatus('관리자 토큰이 저장되어 있습니다')
-    },
     chatSend: text => {
       if (net?.connected) net.sendChat(text)
       else ui.appendChat(myName, text)

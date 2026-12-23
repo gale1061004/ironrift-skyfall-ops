@@ -74,6 +74,17 @@ try {
   await page.screenshot({ path: join(out, 'smoke-title.png') })
   console.log('smoke: title screen OK')
 
+  // Normal game path must never contain the admin screen/login UI at all.
+  const leak = await page.evaluate(() => ({
+    hasAdminNode: !!document.querySelector('.screen-admin'),
+    screen: document.body.dataset.screen,
+    adminTextVisible: /관리자 페이지|관리자 토큰|관리자 로그인/.test(document.body.innerText),
+  }))
+  if (leak.hasAdminNode || leak.screen === 'admin' || leak.adminTextVisible) {
+    throw new Error(`admin UI leaked onto normal game path: ${JSON.stringify(leak)}`)
+  }
+  console.log('smoke: no admin UI on normal path OK')
+
   // /admin direct access opens the admin page.
   await page.goto(`${base}admin`)
   await waitScreen(page, 'admin')
