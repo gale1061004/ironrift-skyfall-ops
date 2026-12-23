@@ -222,7 +222,6 @@ export class Ui {
       this.button('멀티플레이 대전', () => this.actions.openMultiplayer?.(), '', '방 코드 · 대기섬 · 음성채팅'),
       this.button('ONSLAUGHT', () => this.actions.play('onslaught'), '', '8 waves · boss fight'),
       this.button('DEATHMATCH', () => this.actions.play('deathmatch'), '', '6-bot free-for-all'),
-      this.button('관리자 페이지', () => this.actions.openAdmin?.(), '', '/admin · 채팅·후원·맵·차량·AI 관리'),
       this.button(this.t.t('menu.controls'), () => this.push('controls')),
       this.button(this.t.t('menu.settings'), () => this.push('settings')),
     )
