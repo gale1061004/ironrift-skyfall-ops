@@ -12,6 +12,19 @@ import { wornPaint } from './robot'
  */
 export type VehicleKind = 'buggy' | 'jeep' | 'truck'
 
+/** AI-generated car body key per drivable kind (loaded via the stage stream; procedural mesh is the fallback). */
+export type CarBodyKey = 'sedan' | 'suv' | 'truck'
+export const CAR_BODY_KEY: Record<VehicleKind, CarBodyKey> = { buggy: 'sedan', jeep: 'suv', truck: 'truck' }
+const CAR_BODY = CAR_BODY_KEY
+/** Real-world length (m) each generated body is scaled to; generated GLBs arrive normalized to length 1 along +X. */
+const CAR_LENGTH: Record<VehicleKind, number> = { buggy: 5.4, jeep: 4.9, truck: 7.2 }
+/** Half-extents (m) for the single physics cuboid per kind. */
+const CAR_EXT: Record<VehicleKind, [number, number, number]> = {
+  buggy: [1.0, 0.8, 2.7],
+  jeep: [1.05, 1.05, 2.45],
+  truck: [1.25, 1.55, 3.6],
+}
+
 export const VEHICLE_STATS: Record<VehicleKind, { name: string; maxSpeed: number; accel: number; turn: number; health: number }> = {
   buggy: { name: '돌격 버기', maxSpeed: 34, accel: 22, turn: 2.4, health: 260 },
   jeep: { name: '군용 지프', maxSpeed: 26, accel: 17, turn: 1.9, health: 420 },
@@ -159,7 +172,7 @@ export class Vehicle {
   readonly kind: VehicleKind
   readonly root: THREE.Group
   private readonly wheels: THREE.Group[]
-  private readonly turret?: THREE.Group
+  private turret?: THREE.Group
   readonly collider: RAPIER.Collider
   readonly body: RAPIER.RigidBody
   readonly pos = new THREE.Vector3()
@@ -177,7 +190,9 @@ export class Vehicle {
 
   constructor(kind: VehicleKind, physics: Physics, at: THREE.Vector3, yaw: number) {
     this.kind = kind
-    const built = buildVehicleMesh(kind)
+    // Prefer the AI-generated real-car body when it has streamed in; the procedural mesh is the fallback.
+    const src = Vehicle.carBodies?.[CAR_BODY[kind]]
+    const built: { root: THREE.Group; wheels: THREE.Group[]; turret?: THREE.Group } = src ? Vehicle.buildGeneratedBody(src, kind) : buildVehicleMesh(kind)
     this.root = built.root
     this.wheels = built.wheels
     this.turret = built.turret
@@ -185,17 +200,58 @@ export class Vehicle {
     this.health = this.maxHealth
     this.yaw = yaw
     this.pos.copy(at)
-    const ext: Record<VehicleKind, [number, number, number]> = {
-      buggy: [1.0, 0.8, 2.1],
-      jeep: [1.05, 1.0, 2.3],
-      truck: [1.2, 1.3, 3.4],
-    }
-    this.halfExtents = ext[kind]
-    const [hx, hy, hz] = ext[kind]
+    this.halfExtents = CAR_EXT[kind]
+    const [hx, hy, hz] = this.halfExtents
     this.body = physics.world.createRigidBody(RAPIER.RigidBodyDesc.kinematicPositionBased().setTranslation(at.x, at.y + hy + 0.1, at.z))
     this.collider = physics.world.createCollider(RAPIER.ColliderDesc.cuboid(hx, hy, hz), this.body)
     this.root.position.copy(at)
     this.root.rotation.y = yaw
+  }
+
+  /** Generated car bodies registered by the game once the stage stream delivers them. */
+  static carBodies: Partial<Record<CarBodyKey, THREE.Object3D>> | null = null
+
+  /** Swap the current (procedural) visuals for a generated car body once it streams in. */
+  applyGeneratedBody(src: THREE.Object3D): void {
+    const built = Vehicle.buildGeneratedBody(src, this.kind)
+    while (this.root.children.length) this.root.remove(this.root.children[0])
+    this.root.add(built.root)
+    this.wheels.length = 0
+    this.turret = undefined
+  }
+
+  /**
+   * Wrap a generated GLB body for the drive model. Generated cars arrive normalized to length 1
+   * along +X (front toward +X, wheels baked into the mesh), so the wrapper rotates them to the
+   * game's -Z-forward convention, scales to real-world length, grounds the lowest point at y=0,
+   * and returns no separate wheel groups (wheels are part of the body; spin is not animated).
+   */
+  private static buildGeneratedBody(src: THREE.Object3D, kind: VehicleKind): { root: THREE.Group; wheels: THREE.Group[] } {
+    const clone = src.clone(true)
+    clone.traverse(o => {
+      const m = o as THREE.Mesh
+      if (!m.isMesh) return
+      m.castShadow = true
+      m.receiveShadow = true
+      m.frustumCulled = false
+    })
+    const holder = new THREE.Group()
+    holder.add(clone)
+    const bb = new THREE.Box3().setFromObject(holder)
+    const size = bb.getSize(new THREE.Vector3())
+    const s = CAR_LENGTH[kind] / Math.max(0.001, size.x)
+    clone.scale.setScalar(s)
+    // Rotate the holder (generated front faces +X; the drive model faces -Z: rotating +90° about Y
+    // maps +X to -Z), then offset the holder so the body is centred on the origin and rests on y=0.
+    // The offset must live on the holder, not the clone: clone.position is pre-rotation, so writing
+    // the post-rotation centre into it would swing the body metres away from the vehicle origin.
+    clone.rotation.y = Math.PI / 2
+    const bb2 = new THREE.Box3().setFromObject(holder)
+    const c2 = bb2.getCenter(new THREE.Vector3())
+    holder.position.set(-c2.x, -bb2.min.y, -c2.z)
+    const root = new THREE.Group()
+    root.add(holder)
+    return { root, wheels: [] }
   }
 
   get center(): THREE.Vector3 {

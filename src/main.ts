@@ -50,19 +50,37 @@ async function boot(): Promise<void> {
   let net: NetClient | null = null
   let remotes: RemoteRenderer | null = null
   let chatHeld = false
+  let lastLobbySlot = -1
   const isAdminPath = location.pathname.replace(/\/$/, '') === '/admin'
   const urlRoom = new URLSearchParams(location.search).get('room')?.toUpperCase() || ''
   const applyRoomState = (rs: NetRoomState) => {
     const seats = Object.values(rs.seats || {})
-    const names = seats.map(s => `${s.name}${s.sponsor ? ` (${s.sponsor})` : ''}${s.admin ? ' 👑' : ''} · ${s.kills}킬`).join('\n')
+    const ranked = [...seats].sort((a, b) => b.kills - a.kills || a.deaths - b.deaths || a.name.localeCompare(b.name))
+    const names = ranked.map((s, i) => `${i + 1}. ${s.name}${s.sponsor ? ` (${s.sponsor})` : ''}${s.admin ? ' 👑' : ''} · ${s.kills}킬/${s.deaths}데스${s.connected ? '' : ' (오프라인)'}${rs.hostId === s.id ? ' · 방장' : ''}`).join('\n')
     ui.setLobbyRoom(rs.code, names || '참가자 없음')
     ui.setLobbyStatus(`방 ${rs.code} · ${rs.phase}${rs.hostId && net && rs.hostId === net.seatId ? ' · 당신은 방장입니다' : ''}`)
     if (net?.admin) ui.setAdminStatus(`관리자 로그인됨 · 방 ${rs.code} · ${seats.filter(s => s.connected).length}명 접속`)
+    // 3D 대기섬: seat the local player on their ring slot (once per seat index); hide panels on start.
+    if (game && rs.phase === 'lobby' && game.mode === 'lobby' && net) {
+      const ids = Object.keys(rs.seats || {})
+      const myIdx = ids.indexOf(net.seatId)
+      if (myIdx >= 0 && myIdx !== lastLobbySlot) {
+        lastLobbySlot = myIdx
+        game.placeLobbySlot(myIdx)
+      }
+    }
+    if ((rs.phase === 'countdown' || rs.phase === 'live') && ui.screen === 'lobby') {
+      ui.show('hud')
+      if (game && game.mode === 'lobby') {
+        game.startWarzone({ mode: 'multi', aiCount: (rs.settings?.aiCount ?? 8) })
+      }
+    }
   }
   const handleAdminIntent = (action: string, payload: Record<string, unknown> = {}) => {
     if (action === '__create_room__') {
       if (!net) net = makeNet()
       net.setOpts({ name: myName, color: myColor, playerId, adminToken })
+      lastLobbySlot = -1
       ui.setLobbyStatus('새 방 만드는 중…')
       void net.createRoom()
       return
@@ -82,8 +100,11 @@ async function boot(): Promise<void> {
       net?.disconnect()
       net = null
       game?.clearRemotePlayers()
+      game?.toTitle()
       ui.setLobbyRoom('', '')
       ui.setLobbyStatus('서버에 연결되지 않음')
+      ui.show('title')
+      input.unlockPointer()
       return
     }
     if (action === '__host_start__') {
@@ -305,13 +326,19 @@ async function boot(): Promise<void> {
     openMultiplayer: () => {
       ui.push('lobby')
       if (!net) net = makeNet()
-      if (game) net.attachGame(game)
+      if (game) {
+        net.attachGame(game)
+        if (game.mode !== 'lobby' && game.mode !== 'playing' && game.mode !== 'countdown') {
+          game.enterLobbyIsland(0)
+        }
+      }
       if (!net.connected) {
         ui.setLobbyStatus('서버 연결 중…')
         void net.connect(urlRoom)
       } else {
         ui.setLobbyStatus(`서버 연결됨 · 방 ${net.room} 참가 중`)
       }
+      input.lockPointer()
     },
     chatSend: text => {
       if (net?.connected) net.sendChat(text)
@@ -418,6 +445,10 @@ async function boot(): Promise<void> {
     ui.setAdminStatus(adminToken ? '관리자 토큰이 저장되어 있습니다' : '관리자 아님 — 토큰을 입력하세요')
   }
   if (urlRoom) {
+    // Invite link: go straight to the 3D lobby island instead of sitting on the title screen
+    // (the room join itself happens over the socket below).
+    ui.push('lobby')
+    if (g.mode !== 'lobby') g.enterLobbyIsland(0)
     ui.setLobbyStatus(`방 ${urlRoom} 참가 시도 중…`)
     void net.connect(urlRoom)
   }

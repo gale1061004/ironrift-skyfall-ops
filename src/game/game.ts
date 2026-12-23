@@ -22,10 +22,10 @@ import { computeScore, createMatch, leader, placement, recordShot, registerKill,
 import type { Staged, StageId } from './stages'
 import { tuning } from './tuning'
 import { buildWorldMap, DEFAULT_MAP, type MapParams, type WorldMap } from './worldmap'
-import { Vehicle, VEHICLE_STATS, type VehicleKind } from './vehicles'
+import { Vehicle, VEHICLE_STATS, CAR_BODY_KEY, type VehicleKind } from './vehicles'
 import { Arsenal, type HitKind } from './weapons'
 
-export type Mode = 'attract' | 'countdown' | 'playing' | 'paused' | 'ended'
+export type Mode = 'attract' | 'lobby' | 'countdown' | 'playing' | 'paused' | 'ended'
 export type GameMode = 'onslaught' | 'deathmatch'
 
 /** Warzone battle modes selectable from the title screen. */
@@ -406,6 +406,15 @@ export class Game implements CombatWorld {
     gate.onStageReady = s => {
       prevReady?.(s)
       if (this.staged.sts) this.arena.attachSts(this.staged.sts)
+      // AI-generated car bodies (stage 2): register them so new vehicles use real-car meshes.
+      if (this.staged.cars) {
+        Vehicle.carBodies = this.staged.cars
+        // Vehicles already spawned with the procedural fallback get the real-car body now.
+        for (const v of this.vehicles) {
+          const body = this.staged.cars[CAR_BODY_KEY[v.kind]]
+          if (body) v.applyGeneratedBody(body)
+        }
+      }
       // Later enemy types arrive with their stage; build their pools as soon as the assets land.
       if (this.waveBots.scrapper.length) this.ensureStagePools()
       // Deathmatch started before the Sentinel rig landed: swap the robots in while the countdown runs.
@@ -946,6 +955,9 @@ export class Game implements CombatWorld {
 
   /** Remove the warzone map + vehicles (back to the container arena). */
   private teardownWarzone(): void {
+    // Back to the container arena: its meshes and colliders must be live again (buildWarzone hides them).
+    this.arena.group.visible = true
+    for (const c of this.arena.colliders) c.setEnabled(true)
     if (!this.world) return
     this.scene.remove(this.world.group)
     this.world.dispose()
@@ -988,6 +1000,10 @@ export class Game implements CombatWorld {
     this.vehicles.length = 0
     this.world = buildWorldMap(this.physics, this.libRef, this.worldParams)
     this.scene.add(this.world.group)
+    // The container arena shares the origin with the warzone base; hide its meshes AND disable its
+    // colliders so invisible container walls do not block the lobby island / drop field.
+    this.arena.group.visible = false
+    for (const c of this.arena.colliders) c.setEnabled(false)
     // Fog + sky for a huge map: the container arena fog would white-out at 200 m.
     const fog = this.scene.fog as THREE.FogExp2
     fog.density = 0.00055
@@ -1531,6 +1547,81 @@ export class Game implements CombatWorld {
     this.enterAttract()
   }
 
+  /**
+   * Ring-slot position for a seat on the 대기섬 parade ground.
+   * Slots sit on an open ring (r 20/27) clear of the centre floodlight pole (0,0),
+   * the HQ/barracks/hangar blocks and the parked vehicle spots near the base centre,
+   * so the third-person camera behind each soldier is never inside a vehicle or wall.
+   */
+  lobbySlotPos(seatIndex: number): { pos: THREE.Vector3; yaw: number } {
+    const w = this.world!
+    const slots = 16
+    const idx = ((seatIndex % slots) + slots) % slots
+    const ang = (idx / slots) * Math.PI * 2 + Math.PI / slots
+    const r = idx < 8 ? 20 : 27
+    const x = Math.cos(ang) * r
+    const z = Math.sin(ang) * r
+    return { pos: new THREE.Vector3(x, w.heightAt(x, z), z), yaw: Math.atan2(-x, -z) }
+  }
+
+  /** Place the local player on their 대기섬 ring slot without rebuilding the world. */
+  placeLobbySlot(seatIndex: number): void {
+    if (!this.world) return
+    const { pos, yaw } = this.lobbySlotPos(seatIndex)
+    this.player.spawn(pos, yaw)
+    this.player.falling = false
+    this.player.parachute = false
+    this.player.velocity.set(0, 0, 0)
+  }
+
+  /** 3D 대기섬: stand on the central base parade ground with the other players before the drop. */
+  enterLobbyIsland(seatIndex = 0): void {
+    this.warMode = 'multi'
+    this.buildWarzone()
+    this.applyKoreanTimeWeather()
+    this.audio.restoreWorld()
+    this.audio.setPaused(false)
+    this.mode = 'lobby'
+    this.dropPhase = 'none'
+    this.driving = null
+    this.trauma = 0
+    this.endOverdrive(true)
+    this.renderer.fx.damage = 0
+    this.renderer.fx.lowHealth = 0
+    this.renderer.fx.overdrive = 0
+    this.placeLobbySlot(seatIndex)
+    this.cameraMode = 'third'
+    // Snap the chase camera behind the soldier on entry (no long lerp across the base).
+    this.camera.position.copy(this.player.position).add(new THREE.Vector3(0, 2.2, 7))
+    this.mapOpen = false
+    this.arsenal.reset()
+  }
+
+  /** Local seat order on the 대기섬 (stable ring slot per room seat). */
+  lobbySeatIndex(seatId: string, seatIds: string[]): number {
+    const i = seatIds.indexOf(seatId)
+    return i >= 0 ? i : 0
+  }
+
+  /** Keep the player inside the 대기섬 parade ground while waiting. */
+  private stepLobbyIsland(dt: number): void {
+    if (!this.world || this.mode !== 'lobby') return
+    const p = this.player.position
+    const d = Math.hypot(p.x, p.z)
+    const maxR = 44
+    if (d > maxR) {
+      const s = maxR / Math.max(0.001, d)
+      const nx = p.x * s
+      const nz = p.z * s
+      const ny = this.world.heightAt(nx, nz)
+      this.player.body.setNextKinematicTranslation({ x: nx, y: ny + 0.95, z: nz })
+      this.player.body.setTranslation({ x: nx, y: ny + 0.95, z: nz }, true)
+      this.player.position.set(nx, ny, nz)
+      this.player.velocity.set(0, 0, 0)
+    }
+    void dt
+  }
+
   private playerDied(info: DamageInfo): void {
     this.player.alive = false
     this.player.deadTime = 0
@@ -1980,7 +2071,7 @@ export class Game implements CombatWorld {
       }
     }
     const playing = this.mode === 'playing'
-    const controllable = playing && this.player.alive
+    const controllable = (playing || this.mode === 'lobby') && this.player.alive
     if (this.mode !== 'attract') {
       const intent = {
         x: controllable ? input.move.x : 0,
@@ -2058,6 +2149,7 @@ export class Game implements CombatWorld {
       input.consume('camera'); input.consume('scope'); input.consume('map')
     }
     // Warzone: skyfall drop + driving + battery.
+    if (this.mode === 'lobby') this.stepLobbyIsland(dt)
     if (this.world) {
       this.stepDrop(dt)
       this.stepDriving(dt)
@@ -2450,8 +2542,8 @@ export class Game implements CombatWorld {
   // ─── presentation ─────────────────────────────────────────────────────
   render(alpha: number, frameDt: number): void {
     const cam = this.camera
-    const look = this.mode === 'playing' || this.mode === 'countdown' ? this.input.takeLook() : (this.input.takeLook(), { x: 0, y: 0 })
-    if (this.player.alive && (this.mode === 'playing' || this.mode === 'countdown')) {
+    const look = this.mode === 'playing' || this.mode === 'countdown' || this.mode === 'lobby' ? this.input.takeLook() : (this.input.takeLook(), { x: 0, y: 0 })
+    if (this.player.alive && (this.mode === 'playing' || this.mode === 'countdown' || this.mode === 'lobby')) {
       const adsK = 1 - this.arsenal.ads * 0.35
       this.player.yaw -= look.x * adsK
       this.player.pitch = THREE.MathUtils.clamp(this.player.pitch - look.y * adsK, -1.5, 1.5)
@@ -2471,7 +2563,7 @@ export class Game implements CombatWorld {
       this.scene.add(this.body.parts.root)
     }
     if (this.body) {
-      const on = this.player.alive && (this.mode === 'playing' || this.mode === 'countdown' || this.mode === 'paused')
+      const on = this.player.alive && (this.mode === 'playing' || this.mode === 'countdown' || this.mode === 'paused' || this.mode === 'lobby')
       this.bodyFeet.lerpVectors(this.player.prevPosition, this.player.position, alpha)
       ;(this.body as unknown as { wantThird?: boolean }).wantThird = this.cameraMode === 'third' && !this.driving
       this.body.update(dt, on, this.bodyFeet, this.player.yaw, this.player.pitch, this.player.velocity, this.player.crouch)
@@ -2513,7 +2605,8 @@ export class Game implements CombatWorld {
       if (this.cameraMode === 'third' && !this.driving && !scoped) {
         // 3인칭: shoulder camera behind the soldier (body shadow mesh becomes visible).
         const back = this.camTmp.set(Math.sin(this.player.yaw) * Math.cos(this.player.pitch), -Math.sin(this.player.pitch), Math.cos(this.player.yaw) * Math.cos(this.player.pitch))
-        const dist = 4.6
+        // 대기섬에서는 몸이 화면을 가득 채우지 않도록 더 멀리서 본다.
+        const dist = this.mode === 'lobby' ? 7.5 : 4.6
         const desired = this.camTmp2.copy(eye).addScaledVector(back, dist).add(new THREE.Vector3(0.55, 0.35, 0))
         const gy = this.world ? this.world.heightAt(desired.x, desired.z) + 0.5 : eye.y - 1.2
         desired.y = Math.max(desired.y, gy)

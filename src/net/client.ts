@@ -68,6 +68,8 @@ export class NetClient {
   private localStream: MediaStream | null = null
   private peers = new Map<string, RTCPeerConnection>()
   private audioEls = new Map<string, HTMLAudioElement>()
+  /** ICE candidates that arrived before the peer had a remote description (early-trickle race). */
+  private pendingIce = new Map<string, RTCIceCandidateInit[]>()
   private game: Game | null = null
   private opts: { name: string; color: string; playerId: string; adminToken: string }
 
@@ -231,7 +233,7 @@ export class NetClient {
     this.poseTimer = window.setInterval(() => {
       if (!this.game || !this.connected) return
       const phase = this.state?.phase
-      if (phase !== 'live' && phase !== 'countdown') return
+      if (phase !== 'live' && phase !== 'countdown' && phase !== 'lobby') return
       const p = this.game.localPose()
       this.poseSeq += 1
       this.send({ t: 'pose', pose: { ...p, seq: this.poseSeq }, vehicle: p.vehicle })
@@ -288,6 +290,9 @@ export class NetClient {
         this.state = rs
         this.syncRemoteSeats(rs)
         this.events.onRoom?.(rs)
+        // A seat that enables voice later never triggers our mesh build again unless we re-check
+        // on every room update (the first side to enable has nobody to offer to yet).
+        if (this.voiceEnabled) void this.ensureVoiceMesh()
         if (rs.event?.kind === 'match_end') this.game?.clearRemotePlayers()
       }
     } else if (t === 'pose') {
@@ -464,17 +469,45 @@ export class NetClient {
     }
     try {
       if (kind === 'offer') {
+        // Glare: both sides offered at once. The smaller seat id keeps its offer (same rule as
+        // ensureVoiceMesh), the other side rolls back and answers instead of failing setRemote.
+        if (pc.signalingState === 'have-local-offer') {
+          if (this.seatId < from) return
+          await pc.setLocalDescription({ type: 'rollback' })
+        }
         await pc.setRemoteDescription(payload as RTCSessionDescriptionInit)
+        await this.flushIce(from, pc)
         const answer = await pc.createAnswer()
         await pc.setLocalDescription(answer)
         this.send({ t: 'voice', to: from, kind: 'answer', payload: answer })
       } else if (kind === 'answer') {
         await pc.setRemoteDescription(payload as RTCSessionDescriptionInit)
+        await this.flushIce(from, pc)
       } else if (kind === 'candidate' && payload) {
-        await pc.addIceCandidate(payload as RTCIceCandidateInit)
+        // Candidates can beat the offer/answer: queue them until a remote description exists.
+        if (!pc.remoteDescription) {
+          const q = this.pendingIce.get(from) ?? []
+          q.push(payload as RTCIceCandidateInit)
+          this.pendingIce.set(from, q)
+        } else {
+          await pc.addIceCandidate(payload as RTCIceCandidateInit)
+        }
       }
     } catch {
       /* stale signal */
+    }
+  }
+
+  private async flushIce(peerId: string, pc: RTCPeerConnection): Promise<void> {
+    const q = this.pendingIce.get(peerId)
+    if (!q) return
+    this.pendingIce.delete(peerId)
+    for (const cand of q) {
+      try {
+        await pc.addIceCandidate(cand)
+      } catch {
+        /* stale candidate */
+      }
     }
   }
 
@@ -485,6 +518,7 @@ export class NetClient {
       } catch {}
     }
     this.peers.clear()
+    this.pendingIce.clear()
     for (const el of this.audioEls.values()) el.remove()
     this.audioEls.clear()
     if (this.localStream) {

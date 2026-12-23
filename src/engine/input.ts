@@ -34,7 +34,9 @@ const KEY_BINDINGS: Record<Action, string[]> = {
   camera: ['KeyB'],
   scope: ['KeyX', 'Digit4'],
 }
-const PRESS_TTL = 100
+// Kept generous: chat/voice presses are consumed in the render callback, and on a slow frame
+// (heavy scene, software rendering) a 100 ms press could expire before the next frame saw it.
+const PRESS_TTL = 350
 const MOVE_KEYS = { up: ['KeyW', 'ArrowUp'], down: ['KeyS', 'ArrowDown'], left: ['KeyA', 'ArrowLeft'], right: ['KeyD', 'ArrowRight'] }
 // Standard gamepad: A=0 B=1 X=2 Y=3 LB=4 RB=5 LT=6 RT=7 Back=8 Start=9 L3=10.
 const PAD_BINDINGS: Partial<Record<Action, number[]>> = { jump: [0], sprint: [10], fire: [7], ads: [6], reload: [2], nextWeapon: [3, 5], prevWeapon: [4], scoreboard: [8], pause: [9], confirm: [0], back: [1], slide: [11], overdrive: [12], grenade: [13] }

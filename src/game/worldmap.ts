@@ -183,7 +183,10 @@ export function buildWorldMap(physics: Physics, lib: Library, params: MapParams)
     h = h * (1 - lakeK) + (water - 3.2) * lakeK
     // Flat parade ground at the centre base.
     const flat = smoothstep(95, 42, distC)
-    h = h * (1 - flat) + 0.4 * flat
+    // The base must sit above the waterline: at 0.4 m the parade ground (and every vehicle parked
+    // there) was under the 2.4 m water plane, so the lobby island and fleet looked submerged.
+    const baseH = Math.max(4.2, water + 1.8)
+    h = h * (1 - flat) + baseH * flat
     // Gentle sea floor falloff so the shoreline reads.
     h -= (1 - edge) * 14
     return h

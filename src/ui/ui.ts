@@ -768,34 +768,35 @@ export class Ui {
   private chatLines: string[] = []
 
   private buildLobby(): void {
-    const n = el('div', 'panel-screen', `
-      <div class="panel panel-cut wide lobby-panel">
-        <h2>멀티플레이 로비 <small>대기섬</small></h2>
-        <div class="lobby-grid">
-          <div class="lobby-left">
-            <label class="lrow"><span>닉네임</span><input data-k="nick" type="text" maxlength="16" placeholder="PLAYER" autocomplete="off"/></label>
-            <label class="lrow"><span>방 코드</span><input data-k="roomCode" type="text" maxlength="8" placeholder="ABC123" autocomplete="off"/></label>
-            <div class="menu row-start">
-              <button class="btn primary" data-k="createRoom" type="button"><span>방 만들기</span></button>
-              <button class="btn" data-k="joinRoom" type="button"><span>방 참가</span></button>
-              <button class="btn" data-k="leaveRoom" type="button"><span>나가기</span></button>
-            </div>
-            <div class="lobby-status" data-k="lobbyStatus">서버에 연결되지 않음</div>
-            <div class="lobby-room" data-k="lobbyRoom"></div>
-            <div class="lobby-seats" data-k="lobbySeats"></div>
-            <div class="menu row-start">
-              <button class="btn primary" data-k="hostStart" type="button"><span>방장: 게임 시작</span></button>
-              <button class="btn" data-k="voiceToggle2" type="button"><span>음성채팅 켜기</span></button>
-              <button class="btn" data-k="skinBtn" type="button"><span>스킨 생성</span></button>
-            </div>
-            <div class="hint">방장이 시작하면 대기섬 → 암전 → 북한 침투 → 전투기 폭발 → 낙하산 강하. [F]를 눌러야 살아남습니다.</div>
-          </div>
-          <div class="lobby-right">
-            <div class="lobby-chatlog" data-k="lobbyChat"></div>
-            <label class="lrow"><span>채팅</span><input data-k="lobbyChatInput" type="text" maxlength="300" placeholder="메시지 입력 후 Enter" autocomplete="off"/></label>
-          </div>
+    const n = el('div', '', `
+      <div class="lobby-hud-top">
+        <div class="lobby-title">대기섬 <small>멀티플레이 로비 · 3D</small></div>
+        <div class="lobby-status" data-k="lobbyStatus">서버에 연결되지 않음</div>
+        <div class="lobby-room" data-k="lobbyRoom"></div>
+        <div class="lobby-invite" data-k="lobbyInvite"></div>
+      </div>
+      <div class="lobby-panel-left panel-cut">
+        <div class="lobby-panel-head">참가자 · 랭킹 <small>[Tab] 점수판</small></div>
+        <div class="lobby-seats" data-k="lobbySeats"></div>
+        <label class="lrow"><span>닉네임</span><input data-k="nick" type="text" maxlength="16" placeholder="PLAYER" autocomplete="off"/></label>
+        <label class="lrow"><span>방 코드</span><input data-k="roomCode" type="text" maxlength="8" placeholder="ABC123" autocomplete="off"/></label>
+        <div class="menu row-start">
+          <button class="btn primary" data-k="createRoom" type="button"><span>방 만들기</span></button>
+          <button class="btn" data-k="joinRoom" type="button"><span>방 참가</span></button>
+          <button class="btn" data-k="leaveRoom" type="button"><span>나가기</span></button>
         </div>
+        <div class="menu row-start">
+          <button class="btn primary" data-k="hostStart" type="button"><span>방장: 게임 시작</span></button>
+          <button class="btn" data-k="voiceToggle2" type="button"><span>음성채팅 켜기</span></button>
+          <button class="btn" data-k="skinBtn" type="button"><span>스킨 생성</span></button>
+        </div>
+        <div class="hint">WASD 이동 · 마우스 둘러보기 · 방장이 시작하면 강하가 시작됩니다. [F] 낙하산</div>
         <div class="menu row-end"><button class="btn" data-k="lobbyBack" type="button"><span>뒤로</span></button></div>
+      </div>
+      <div class="lobby-chat">
+        <div class="chat-head">채팅 <small>[T] 입력 · Enter 전송</small></div>
+        <div class="lobby-chatlog" data-k="lobbyChat"></div>
+        <input class="chat-input lobby-chat-input" data-k="lobbyChatInput" type="text" maxlength="300" placeholder="메시지 입력 후 Enter" autocomplete="off"/>
       </div>`)
     n.querySelectorAll<HTMLElement>('[data-k]').forEach(e => (this.E[`lobby-${e.dataset.k}`] = e))
     ;(this.E['lobby-createRoom'] as HTMLButtonElement).addEventListener('click', () => this.actions.adminAction?.('__create_room__'))
@@ -955,7 +956,31 @@ export class Ui {
     const s = this.E['lobby-lobbySeats']
     if (s) s.textContent = seatsText
     const inp = this.E['lobby-roomCode'] as HTMLInputElement | undefined
-    if (inp && code && !inp.value) inp.value = code
+    if (inp && code && (!inp.value || inp.dataset.room === inp.value)) { inp.value = code; inp.dataset.room = code }
+    const inv = this.E['lobby-lobbyInvite'] as HTMLElement | undefined
+    if (inv) {
+      if (code) {
+        const link = `${location.origin}${location.pathname.replace(/\/admin$/, '')}?room=${code}`
+        inv.innerHTML = ''
+        const codeEl = document.createElement('code')
+        codeEl.textContent = code
+        const btn = document.createElement('button')
+        btn.type = 'button'
+        btn.textContent = '초대 링크 복사'
+        btn.addEventListener('click', () => {
+          const done = () => { btn.textContent = '복사됨!' }
+          if (navigator.clipboard?.writeText) void navigator.clipboard.writeText(link).then(done, done)
+          else done()
+        })
+        const linkEl = document.createElement('span')
+        linkEl.style.cssText = 'color:#9fb0bd;font-size:11px;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap'
+        linkEl.textContent = link
+        linkEl.title = link
+        inv.append(codeEl, btn, linkEl)
+      } else {
+        inv.innerHTML = ''
+      }
+    }
   }
 
   setAdminStatus(text: string): void {

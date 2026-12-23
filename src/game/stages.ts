@@ -26,6 +26,8 @@ export type Staged = {
   hound?: THREE.Object3D
   /** V5: ship-to-shore crane scan for the quay skyline (stage 2). */
   sts?: THREE.Object3D
+  /** AI-generated real-car bodies (stage 2 background stream): luxury sedan / military SUV / military truck. */
+  cars?: Partial<Record<'sedan' | 'suv' | 'truck', THREE.Object3D>>
   /** Scanned first-person weapons and arms (stage 1: rifle, shotgun, arms; stage 3: launcher, rocket). */
   vm: VmAssets
   fx?: FxTextures
@@ -95,7 +97,19 @@ export class StageLoader {
           () => this.audio.loadSamples('assets/sfx/', SAMPLE_STAGES.core),
         ]
       case 2:
-        return [char('sentinel'), async () => { this.staged.hound = (await A.gltf('assets/v4chars/hound.glb')).scene }, async () => { this.staged.sts = (await A.gltf('assets/models/sts_crane.glb')).scene }, ...sfx(SAMPLE_STAGES.drones)]
+        return [
+          char('sentinel'),
+          async () => { this.staged.hound = (await A.gltf('assets/v4chars/hound.glb')).scene },
+          async () => { this.staged.sts = (await A.gltf('assets/models/sts_crane.glb')).scene },
+          async () => {
+            this.staged.cars = this.staged.cars ?? {}
+            const files = { sedan: 'luxury_sedan', suv: 'military_suv', truck: 'military_truck' } as const
+            for (const [k, f] of Object.entries(files)) {
+              try { this.staged.cars[k as keyof typeof files] = (await A.gltf(`assets/models/${f}.glb`)).scene } catch { /* procedural fallback */ }
+            }
+          },
+          ...sfx(SAMPLE_STAGES.drones),
+        ]
       case 3:
         return [char('exo'), vm('launcher', 'launcher'), vm('rocket', 'rocket'), ...sfx(SAMPLE_STAGES.heavy)]
       case 4:

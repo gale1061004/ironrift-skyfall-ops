@@ -44,6 +44,9 @@ const YARD_WET = 0.85
 export class Arena {
   readonly group = new THREE.Group()
   readonly tags = new Map<number, ColliderTag>()
+  /** Every static collider this arena created (floor, walls, ramps), so the warzone can disable
+   *  them while its own terrain owns the origin — otherwise invisible container walls remain. */
+  readonly colliders: RAPIER.Collider[] = []
   readonly nav: NavGrid
   sun!: THREE.DirectionalLight
   readonly spawns: THREE.Vector3[] = []
@@ -148,6 +151,7 @@ export class Arena {
     this.queue(mat, geo, m)
     if (opts.collide !== false) {
       const c = this.physics.addStaticBox(new THREE.Vector3(cx, cy, cz), new THREE.Vector3(w, h, d), q)
+      this.colliders.push(c)
       this.tags.set(c.handle, { kind: 'world', surface: opts.surface ?? (mat === 'wall' || mat === 'floor' ? 'concrete' : 'metal') })
     }
   }
@@ -155,6 +159,7 @@ export class Arena {
   private collider(cx: number, cy: number, cz: number, w: number, h: number, d: number, rotY: number, surface: Surface): void {
     tmpQ.setFromAxisAngle(UP, rotY)
     const c = this.physics.addStaticBox(new THREE.Vector3(cx, cy, cz), new THREE.Vector3(w, h, d), tmpQ.clone())
+    this.colliders.push(c)
     this.tags.set(c.handle, { kind: 'world', surface })
   }
 
@@ -300,6 +305,7 @@ export class Arena {
     plane('apron', 130, 80, -105, -0.04, 0, 6)
     plane('apron', 130, 80, 105, -0.04, 0, 6)
     const c = this.physics.addStaticBox(new THREE.Vector3(0, -0.5, 0), new THREE.Vector3(HALF * 2 + 6, 1, HALF * 2 + 6))
+    this.colliders.push(c)
     this.tags.set(c.handle, { kind: 'world', surface: 'concrete' })
   }
 
@@ -384,6 +390,7 @@ export class Arena {
     const mid = new THREE.Vector3((xh + xl) / 2, height / 2, (zh + zl) / 2).addScaledVector(normal, -t / 2)
     this.queue('plate', worldBox(width, t, len, 2), new THREE.Matrix4().compose(mid, q, new THREE.Vector3(1, 1, 1)))
     const c = this.physics.addStaticBox(mid, new THREE.Vector3(width, t, len), q)
+    this.colliders.push(c)
     this.tags.set(c.handle, { kind: 'world', surface: 'metal' })
     for (const s of [-1, 1]) {
       const shape = new THREE.Shape()

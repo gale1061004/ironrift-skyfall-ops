@@ -258,7 +258,7 @@ function handleMessage(room, seat, ws, msg) {
       send(ws, { t: 'pong', build: BUILD, echo: msg.echo ?? null, at: now })
       return
     case 'pose': {
-      if (room.phase !== 'live' && room.phase !== 'countdown') return
+      if (room.phase !== 'live' && room.phase !== 'countdown' && room.phase !== 'lobby') return
       const p = msg.pose || {}
       const num = (v, d = 0) => (Number.isFinite(v) ? v : d)
       const pose = {
