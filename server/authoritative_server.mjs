@@ -1,519 +1,702 @@
-#!/usr/bin/env node
-import { createServer } from 'node:http';
-import { randomBytes } from 'node:crypto';
-import { stat, realpath } from 'node:fs/promises';
-import { createReadStream } from 'node:fs';
-import { pipeline } from 'node:stream/promises';
-import { dirname, extname, join, normalize, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { WebSocketServer, WebSocket } from 'ws';
-
-const MARKER = 'ring-out-v2';
-const HOST = process.env.HOST || '127.0.0.1';
-const PORT = Number(process.env.PORT || 8787);
-const STATIC_ROOT = resolve(process.env.STATIC_ROOT || join(dirname(fileURLToPath(import.meta.url)), '../dist'));
-// Phase deadlines and seat expiry only. There is no physics tick: each client moves its own ball.
-const HOUSEKEEPING_HZ = 20;
-const RECONNECT_GRACE_MS = 60_000;
-const ROOM_IDLE_MS = 10 * 60_000;
-
-// Gameplay rules. The server owns these numbers and sends them in `welcome.rules`; every client
-// runs the same movement and contact code with them (src/game/localBall.ts).
-const ARENA_RADIUS = 10;
-const BALL_RADIUS = 0.8;
-const ACCEL = 16;
-const DAMPING = 1.1;
-const MAX_SPEED = 9;
-const RESTITUTION = 0.95;
-const SPAWN_DISTANCE = 4;
-const WIN_SCORE = 3;
-const COUNTDOWN_MS = 3000;
-const POINT_MS = 1500;
-const ENDED_MS = 5000;
-const MIN_PLAYERS = 2;
-const SEATS = ['p1', 'p2', 'p3', 'p4'];
-// Opposite pairs first: two players face each other, four sit on a cross.
-const SPAWN = {
-  p1: { x: 0, z: SPAWN_DISTANCE }, p2: { x: 0, z: -SPAWN_DISTANCE },
-  p3: { x: SPAWN_DISTANCE, z: 0 }, p4: { x: -SPAWN_DISTANCE, z: 0 },
-};
-// Relay bounds: loose enough for a full-speed bump and a ball leaving the edge, tight enough to
-// drop garbage. They are not a cheat check; clients report their own ball (README: trust model).
-const POSE_POSITION_LIMIT = ARENA_RADIUS + 4;
-const POSE_SPEED_LIMIT = MAX_SPEED * 2;
-// A contact impulse is at most (1 + RESTITUTION) * closing / 2 with closing up to 2 * MAX_SPEED.
-const HIT_IMPULSE_LIMIT = MAX_SPEED * 2;
-const MAX_LATENCY_MS = 1000;
-const MAX_MESSAGES_PER_SECOND = 90;
-// A playing seat that sends no pose for this long is out of the round (a hidden tab stops sending
-// but keeps its socket), so a round always ends.
-const SILENT_MS = 3000;
-// When at most one ball is left, wait this long before scoring: a near-simultaneous fall is no point.
-const RING_OUT_GRACE_MS = 250;
-// A hit is relayed only when the two balls' last poses are within reach of each other, and at most
-// once per pair in this interval (clients send one per pair per `HIT_WINDOW`, at least 250 ms).
-const HIT_REACH_SLACK = 1;
-const HIT_MIN_INTERVAL_MS = 150;
-
-const MIME = new Map([
-  ['.html', 'text/html; charset=utf-8'],
-  ['.js', 'text/javascript; charset=utf-8'],
-  ['.css', 'text/css; charset=utf-8'],
-  ['.json', 'application/json; charset=utf-8'],
-  ['.wasm', 'application/wasm'],
-  ['.png', 'image/png'],
-  ['.jpg', 'image/jpeg'],
-  ['.webp', 'image/webp'],
-  ['.svg', 'image/svg+xml'],
-  ['.ttf', 'font/ttf'],
-  ['.woff2', 'font/woff2'],
-  ['.glb', 'model/gltf-binary'],
-  ['.ogg', 'audio/ogg'],
-  ['.mp3', 'audio/mpeg'],
-  ['.wav', 'audio/wav'],
-]);
-
-const rooms = new Map();
-const MAX_ROOMS = 128;
-const MAX_CLIENTS = 256;
-const MAX_SPECTATORS = 8;
-const MAX_BUFFERED_BYTES = 64 * 1024;
-const allowedOrigins = new Set((process.env.ALLOWED_ORIGINS || '').split(',').map(value => value.trim()).filter(Boolean));
-if (!Number.isInteger(PORT) || PORT < 0 || PORT > 65535) throw new Error('Invalid PORT');
-
-function cleanRoomCode(value) {
-  const code = String(value || '').toUpperCase();
-  return /^[A-Z0-9]{4,8}$/.test(code) ? code : '';
-}
-
-function token() {
-  return randomBytes(18).toString('base64url');
-}
-
-function sendText(ws, text) {
-  if (ws.bufferedAmount > MAX_BUFFERED_BYTES) { ws.terminate(); return; }
-  if (ws.readyState === WebSocket.OPEN) ws.send(text);
-}
-
-function send(ws, payload) {
-  sendText(ws, JSON.stringify(payload));
-}
-
-function emptySeat() {
-  // `playing`: took part when the current round went live. `out`: left the arena or the room this round.
-  // `poseAt`: when the last pose arrived (or the round went live). `hitAt`: last relayed hit per target.
-  return { token: '', socket: null, disconnectedAt: 0, score: 0, playing: false, out: false, poseSeq: 0, pose: null, poseAt: 0, hitAt: {} };
-}
-
-const finite = value => typeof value === 'number' && Number.isFinite(value);
+import { createServer } from 'node:http'
+import { randomUUID } from 'node:crypto'
+import { readFileSync, existsSync } from 'node:fs'
+import { extname, join, normalize } from 'node:path'
+import { WebSocketServer } from 'ws'
 
 /**
- * One room: seats, phases, scores and the ring-out referee. Clients simulate and draw their own
- * balls; the room forwards each owner's pose to everyone else at once and only decides outcomes.
+ * Iron Rift Skyfall Ops — authoritative multiplayer service.
+ *
+ * Owns: rooms (6-char codes), seats, match phases (lobby → countdown → live → ended), the referee
+ * (drop survival is decided by each client's own simulation but reported as an event the server
+ * validates), text chat, WebRTC voice signalling relay, admin broadcasts / overlays / moderation,
+ * and the shared leaderboard. Clients own their own soldier pose (position, yaw, pitch, vehicle)
+ * and publish it ~20×/s; the server relays poses and referees kills, drops and match end.
+ *
+ * One process serves both the WebSocket game endpoint (`/ws`) and, when STATIC_ROOT is set, the
+ * built static client (so a single Render service can host game + server together). The admin page
+ * lives at `/admin` in the client; admin actions arrive over `/ws` with an admin token and over
+ * REST under `/api/admin/*` (also token-gated).
+ *
+ * Protocol build: `ironrift-v1`.
  */
-class Room {
-  constructor(code) {
-    this.code = code;
-    this.lastActivity = Date.now();
-    this.seq = 0;
-    this.round = 0;
-    this.event = { seq: 0, kind: '', seat: '' };
-    this.winner = '';
-    this.phase = 'waiting';
-    this.phaseEndsAt = 0;
-    // While live: when the last ball standing scores, unless it also falls first.
-    this.settleAt = 0;
-    this.seats = Object.fromEntries(SEATS.map(side => [side, emptySeat()]));
-    this.observers = new Set();
-  }
+export const BUILD = 'ironrift-v1'
+const MAX_ROOMS = 256
+const MAX_CONNS = 1024
+const MAX_SEATS = 16
+const MAX_MSG = 32 * 1024
+const RESUME_GRACE_MS = 90_000
+const ROOM_IDLE_MS = 15 * 60_000
+const POSE_BOUND = 4000
+const ADMIN_TOKEN = process.env.ADMIN_TOKEN || 'ironrift-admin-2026'
 
-  connected(side) {
-    return this.seats[side].socket?.readyState === WebSocket.OPEN;
-  }
+const PORT = Number(process.env.PORT || 8787)
+const HOST = process.env.HOST || '127.0.0.1'
+const STATIC_ROOT = process.env.STATIC_ROOT || ''
+const ALLOWED_ORIGINS = new Set((process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean))
 
-  connectedSeats() {
-    return SEATS.filter(side => this.connected(side));
-  }
+const rooms = new Map() // code -> room
+const connections = new Set()
+const bans = new Set() // playerId (or name) banned by an admin
+const leaderboard = [] // {name, score, kills, at}
+const stats = { startedAt: Date.now(), matches: 0, kills: 0, peakConns: 0 }
 
-  alive() {
-    return SEATS.filter(side => this.seats[side].playing && !this.seats[side].out && this.connected(side));
-  }
+function roomCode(rnd = Math.random) {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+  let code = ''
+  for (let i = 0; i < 6; i += 1) code += chars[Math.floor(rnd() * chars.length)]
+  return code
+}
 
-  attach(ws, side) {
-    Object.assign(this.seats[side], { socket: ws, disconnectedAt: 0, poseSeq: 0 });
+function newRoom(hostSeat) {
+  let code = roomCode()
+  while (rooms.has(code)) code = roomCode()
+  const room = {
+    code,
+    createdAt: Date.now(),
+    lastActive: Date.now(),
+    phase: 'lobby', // lobby | countdown | live | ended
+    phaseEndsAt: 0,
+    seats: new Map(), // seatId -> seat
+    seq: 0,
+    hostId: hostSeat ? hostSeat.id : null,
+    settings: { mode: 'multi', mapSeed: 20261223, mapSize: 1600, aiCount: 8, fragLimit: 20, difficulty: 'normal' },
+    chat: [], // recent messages (bounded)
+    winner: null,
+    dropDeadline: 0,
   }
+  rooms.set(code, room)
+  return room
+}
 
-  claim(ws, resumeToken) {
-    this.lastActivity = Date.now();
-    let role = 'spectator';
-    let resumedMidRound = false;
-    for (const side of SEATS) {
-      const seat = this.seats[side];
-      if (resumeToken && seat.token === resumeToken && (!seat.disconnectedAt || Date.now() - seat.disconnectedAt <= RECONNECT_GRACE_MS)) {
-        if (seat.socket && seat.socket !== ws && seat.socket.readyState === WebSocket.OPEN) {
-          seat.socket.close(4001, 'seat resumed elsewhere');
-        }
-        // A seat that comes back mid-round is out of it, like one that left: the new page cannot
-        // restore its ball, and a spawn pose would move it.
-        if (this.phase === 'live' && seat.playing && !seat.out) {
-          seat.out = true;
-          resumedMidRound = true;
-        }
-        role = side;
-        this.attach(ws, side);
-        break;
-      }
-    }
-    if (role === 'spectator') {
-      for (const side of SEATS) {
-        if (!this.seats[side].token) {
-          role = side;
-          // A new player starts at 0 and joins at the next round that goes live.
-          Object.assign(this.seats[side], { token: token(), score: 0, playing: false, out: false, pose: null });
-          this.attach(ws, side);
-          break;
-        }
-      }
-    }
-    if (role === 'spectator') {
-      if (this.observers.size >= MAX_SPECTATORS) { ws.close(1013, 'room full'); return; }
-      this.observers.add(ws);
-    }
-    ws.room = this;
-    ws.role = role;
-    const resume = role === 'spectator' ? '' : this.seats[role].token;
-    send(ws, { type: 'welcome', marker: MARKER, room: this.code, role, resume_token: resume,
-      rules: { arena_radius: ARENA_RADIUS, ball_radius: BALL_RADIUS, accel: ACCEL, damping: DAMPING, max_speed: MAX_SPEED, restitution: RESTITUTION, win_score: WIN_SCORE },
-      spawn: SPAWN });
-    if (resumedMidRound) this.checkRoundEnd(Date.now());
-    this.tryStart(Date.now());
-    this.broadcast();
-    // A late joiner sees every ball still in play at once instead of waiting for its next pose.
-    for (const side of SEATS) {
-      const pose = this.seats[side].pose;
-      if (pose && side !== role && this.seats[side].playing && !this.seats[side].out) send(ws, this.poseMessage(side, pose));
-    }
-  }
-
-  release(ws) {
-    this.lastActivity = Date.now();
-    if (ws.role in this.seats) {
-      const seat = this.seats[ws.role];
-      if (seat.socket === ws) {
-        Object.assign(seat, { socket: null, disconnectedAt: Date.now() });
-        if (this.phase !== 'waiting' && this.connectedSeats().length < MIN_PLAYERS) {
-          // Not enough players left: the round is void and nobody scores.
-          this.setPhase('waiting', 0);
-        } else if (this.phase === 'live' && seat.playing && !seat.out) {
-          // A player who leaves mid-round is out of it, without a ring-out event.
-          seat.out = true;
-          this.checkRoundEnd(Date.now());
-        }
-      }
-    } else {
-      this.observers.delete(ws);
-    }
-    this.broadcast();
-  }
-
-  /** Relays an owner's pose and referees it. Returns nothing; invalid or stale poses are dropped. */
-  pose(side, message) {
-    const seat = this.seats[side];
-    if (this.phase !== 'live' || !seat.playing || seat.out || message.round !== this.round) return;
-    if (!Number.isSafeInteger(message.seq) || message.seq <= seat.poseSeq) return;
-    const { x, z, vx, vz, lat } = message;
-    if (![x, z, vx, vz].every(finite) || Math.hypot(x, z) > POSE_POSITION_LIMIT || Math.hypot(vx, vz) > POSE_SPEED_LIMIT) return;
-    if (!Number.isSafeInteger(lat) || lat < 0 || lat > MAX_LATENCY_MS) return;
-    seat.poseSeq = message.seq;
-    seat.pose = { seq: message.seq, x, z, vx, vz, lat };
-    seat.poseAt = Date.now();
-    this.lastActivity = seat.poseAt;
-    const text = JSON.stringify(this.poseMessage(side, seat.pose));
-    for (const other of SEATS) {
-      if (other !== side && this.connected(other)) sendText(this.seats[other].socket, text);
-    }
-    for (const socket of this.observers) sendText(socket, text);
-    // Referee: the first reported pose outside the arena puts that ball out of the round.
-    if (Math.hypot(x, z) > ARENA_RADIUS) {
-      seat.out = true;
-      this.emit('ringout', side);
-      this.checkRoundEnd(Date.now());
-    }
-  }
-
-  /**
-   * Relays one contact to the owner of the ball that was hit: the client that detected the contact
-   * applied its own half and sends the other half here. The server does not simulate it; it only
-   * drops hits between balls that are out of reach of each other, and repeats within an interval.
-   */
-  hit(side, message) {
-    const seat = this.seats[side];
-    const target = message.to;
-    if (this.phase !== 'live' || !seat.playing || seat.out || message.round !== this.round) return;
-    if (!SEATS.includes(target) || target === side || !this.connected(target)) return;
-    if (!this.seats[target].playing || this.seats[target].out) return;
-    const { jx, jz } = message;
-    if (![jx, jz].every(finite) || Math.hypot(jx, jz) > HIT_IMPULSE_LIMIT) return;
-    const now = Date.now();
-    if (!this.withinReach(side, target, now) || now - (seat.hitAt[target] || 0) < HIT_MIN_INTERVAL_MS) return;
-    seat.hitAt[target] = now;
-    send(this.seats[target].socket, { type: 'hit', marker: MARKER, room: this.code, seat: side, round: this.round, jx, jz });
-  }
-
-  /**
-   * Whether two balls can touch now: their last poses (spawn before the first one) are at most two
-   * radii apart, plus a slack and the distance each ball may have moved since its pose was taken.
-   */
-  withinReach(a, b, now) {
-    const ball = side => {
-      const seat = this.seats[side];
-      const pose = seat.pose || { ...SPAWN[side], vx: 0, vz: 0, lat: 0 };
-      const age = (Math.min(now - seat.poseAt, MAX_LATENCY_MS) + pose.lat) / 1000;
-      return { ...pose, travel: Math.hypot(pose.vx, pose.vz) * age };
-    };
-    const from = ball(a), to = ball(b);
-    return Math.hypot(from.x - to.x, from.z - to.z) <= 2 * BALL_RADIUS + HIT_REACH_SLACK + from.travel + to.travel;
-  }
-
-  poseMessage(side, pose) {
-    return { type: 'pose', marker: MARKER, room: this.code, seat: side, round: this.round, ...pose };
-  }
-
-  setPhase(phase, durationMs, now = Date.now()) {
-    this.phase = phase;
-    this.phaseEndsAt = durationMs > 0 ? now + durationMs : 0;
-    this.settleAt = 0;
-    if (phase === 'waiting') {
-      for (const side of SEATS) Object.assign(this.seats[side], { playing: false, out: false, pose: null });
-    }
-  }
-
-  tryStart(now) {
-    if (this.phase !== 'waiting' || this.connectedSeats().length < MIN_PLAYERS) return;
-    if (this.winner) this.resetMatch();
-    this.startRound(now);
-  }
-
-  resetMatch() {
-    this.winner = '';
-    for (const side of SEATS) this.seats[side].score = 0;
-  }
-
-  startRound(now) {
-    this.round += 1;
-    for (const side of SEATS) Object.assign(this.seats[side], { playing: false, out: false, pose: null, poseAt: 0, hitAt: {} });
-    this.setPhase('countdown', COUNTDOWN_MS, now);
-  }
-
-  /**
-   * Ends the round once at most one ball is left. The last ball standing takes the point after
-   * `RING_OUT_GRACE_MS`; if it also goes out within that time, nobody scores.
-   */
-  checkRoundEnd(now) {
-    if (this.phase !== 'live') return;
-    const alive = this.alive();
-    if (alive.length > 1) return;
-    if (alive.length === 1) {
-      if (!this.settleAt) this.settleAt = now + RING_OUT_GRACE_MS;
-      if (now < this.settleAt) return;
-    }
-    const winner = alive[0] || '';
-    if (winner) this.seats[winner].score += 1;
-    if (winner && this.seats[winner].score >= WIN_SCORE) {
-      this.winner = winner;
-      this.setPhase('ended', ENDED_MS, now);
-      this.emit('match', winner);
-    } else {
-      this.setPhase('point', POINT_MS, now);
-      this.emit('point', winner);
-    }
-  }
-
-  tick(now) {
-    for (const side of SEATS) {
-      const seat = this.seats[side];
-      if (seat.token && seat.disconnectedAt && now - seat.disconnectedAt > RECONNECT_GRACE_MS) {
-        seat.token = '';
-        seat.disconnectedAt = 0;
-        seat.score = 0;
-      }
-    }
-    if (this.phase !== 'waiting' && this.connectedSeats().length < MIN_PLAYERS) {
-      this.setPhase('waiting', 0, now);
-      this.broadcast();
-      return;
-    }
-    if (this.phase === 'live') {
-      // A silent seat is out without a ring-out event, like one that left.
-      const silent = this.alive().filter(side => now - this.seats[side].poseAt > SILENT_MS);
-      for (const side of silent) this.seats[side].out = true;
-      this.checkRoundEnd(now);
-      if (silent.length && this.phase === 'live') this.broadcast();
-      return;
-    }
-    if (!this.phaseEndsAt || now < this.phaseEndsAt) return;
-    if (this.phase === 'countdown') {
-      // Everyone seated when the round goes live plays it; later arrivals wait for the next one.
-      for (const side of this.connectedSeats()) Object.assign(this.seats[side], { playing: true, poseAt: now });
-      this.setPhase('live', 0, now);
-      this.emit('round', '');
-    } else {
-      if (this.phase === 'ended') this.resetMatch();
-      this.startRound(now);
-      this.broadcast();
-    }
-  }
-
-  emit(kind, seat) {
-    this.event = { seq: this.event.seq + 1, kind, seat };
-    this.broadcast();
-  }
-
-  snapshot() {
-    this.seq += 1;
-    const seats = {};
-    for (const side of SEATS) {
-      const seat = this.seats[side];
-      seats[side] = { connected: this.connected(side), playing: seat.playing, out: seat.out, score: seat.score };
-    }
-    return {
-      type: 'room', marker: MARKER, room: this.code, seq: this.seq, round: this.round,
-      phase: this.phase,
-      phase_ends_in_ms: this.phaseEndsAt ? Math.max(0, this.phaseEndsAt - Date.now()) : 0,
-      seats,
-      winner: this.winner,
-      event: { ...this.event },
-    };
-  }
-
-  /** Room state goes out only when it changes; poses carry all movement. */
-  broadcast() {
-    const text = JSON.stringify(this.snapshot());
-    for (const side of SEATS) {
-      if (this.connected(side)) sendText(this.seats[side].socket, text);
-    }
-    for (const socket of this.observers) {
-      if (socket.readyState === WebSocket.OPEN) sendText(socket, text);
-      else this.observers.delete(socket);
-    }
+function publicSeat(s) {
+  return {
+    id: s.id,
+    name: s.name,
+    admin: s.admin,
+    sponsor: s.sponsor, // "(…)" badge text, e.g. "후원 10만원"
+    color: s.color,
+    connected: s.connected,
+    ready: s.ready,
+    kills: s.kills,
+    deaths: s.deaths,
+    alive: s.alive,
+    pose: s.pose,
+    vehicle: s.vehicle,
   }
 }
 
-function roomFor(code) {
-  if (!rooms.has(code)) rooms.set(code, new Room(code));
-  return rooms.get(code);
+function roomState(room, event) {
+  const seats = {}
+  for (const s of room.seats.values()) seats[s.id] = publicSeat(s)
+  return {
+    code: room.code,
+    phase: room.phase,
+    phaseEndsInMs: Math.max(0, room.phaseEndsAt - Date.now()),
+    hostId: room.hostId,
+    settings: room.settings,
+    seats,
+    winner: room.winner,
+    seq: ++room.seq,
+    ...(event ? { event } : {}),
+  }
 }
 
-const httpServer = createServer(async (request, response) => {
-  try {
-    const url = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`);
-    if (url.pathname === '/healthz') {
-      response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-      response.end(JSON.stringify({ ok: true, marker: MARKER, rooms: rooms.size, uptime: process.uptime() }));
-      return;
-    }
-    let pathname = decodeURIComponent(url.pathname);
-    if (pathname === '/') pathname = '/index.html';
-    const relative = normalize(pathname).replace(/^([/\\])+/, '');
-    const filePath = resolve(STATIC_ROOT, relative);
-    if (!filePath.startsWith(STATIC_ROOT + '/') && filePath !== STATIC_ROOT) throw new Error('invalid path');
-    const info = await stat(filePath);
-    if (!info.isFile()) throw new Error('not a file');
-    const physicalRoot = await realpath(STATIC_ROOT);
-    const physicalFile = await realpath(filePath);
-    if (!physicalFile.startsWith(physicalRoot + '/') || relative.split('/').some(part => part.startsWith('.'))) throw new Error('invalid path');
-    if (!['GET', 'HEAD'].includes(request.method)) { response.writeHead(405); response.end(); return; }
-    response.writeHead(200, {
-      'content-type': MIME.get(extname(filePath).toLowerCase()) || 'application/octet-stream',
-      'cache-control': filePath.endsWith('index.html') || filePath.endsWith('bootstrap.json') ? 'no-store' : 'public, max-age=3600',
-      'x-content-type-options': 'nosniff',
-      'content-length': info.size,
-    });
-    if (request.method === 'HEAD') response.end();
-    else await pipeline(createReadStream(physicalFile), response);
-  } catch {
-    if (response.headersSent) { response.destroy(); return; }
-    response.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
-    response.end('Not found');
-  }
-});
-
-const websocketServer = new WebSocketServer({ noServer: true, maxPayload: 4096 });
-httpServer.on('upgrade', (request, socket, head) => {
-  let url;
-  try { url = new URL(request.url || '/', `http://${request.headers.host || 'localhost'}`); }
-  catch { socket.destroy(); return; }
-  const origin = request.headers.origin;
-  let sameOrigin = false;
-  try { sameOrigin = Boolean(origin) && ['http:', 'https:'].includes(new URL(origin).protocol) && new URL(origin).host === request.headers.host; } catch {}
-  if (websocketServer.clients.size >= MAX_CLIENTS || (origin && !sameOrigin && !allowedOrigins.has(origin))) { socket.destroy(); return; }
-  if (url.pathname !== '/ws') {
-    socket.destroy();
-    return;
-  }
-  const roomCode = cleanRoomCode(url.searchParams.get('room'));
-  if (!roomCode || (!rooms.has(roomCode) && rooms.size >= MAX_ROOMS)) {
-    socket.destroy();
-    return;
-  }
-  websocketServer.handleUpgrade(request, socket, head, ws => {
-    websocketServer.emit('connection', ws, request, roomCode, url.searchParams.get('resume') || '');
-  });
-});
-
-
-websocketServer.on('connection', (ws, _request, roomCode, resumeToken) => {
-  const room = roomFor(roomCode);
-  ws.alive = true;
-  ws.on('pong', () => { ws.alive = true; });
-  let messageWindow = Date.now();
-  let messageCount = 0;
-  room.claim(ws, resumeToken);
-  ws.on('message', data => {
+function send(ws, obj) {
+  if (ws.readyState === 1) {
     try {
-      if (Date.now() - messageWindow >= 1000) { messageWindow = Date.now(); messageCount = 0; }
-      if (++messageCount > MAX_MESSAGES_PER_SECOND) { ws.close(1008, 'message rate exceeded'); return; }
-      const message = JSON.parse(data.toString());
-      if (message?.type === 'pose' && room.seats[ws.role]?.socket === ws) room.pose(ws.role, message);
-      else if (message?.type === 'hit' && room.seats[ws.role]?.socket === ws) room.hit(ws.role, message);
-      // Clients measure their latency with this echo; it also keeps their idle timer fed.
-      else if (message?.type === 'ping' && Number.isSafeInteger(message.t) && message.t >= 0) send(ws, { type: 'pong', marker: MARKER, room: room.code, t: message.t });
+      ws.send(JSON.stringify(obj))
     } catch {
-      send(ws, { type: 'error', marker: MARKER, room: room.code, code: 'invalid_message' });
+      /* socket died mid-send */
     }
-  });
-  ws.on('close', () => room.release(ws));
-  ws.on('error', () => room.release(ws));
-});
-
-setInterval(() => {
-  for (const ws of websocketServer.clients) {
-    if (!ws.alive) { ws.terminate(); continue; }
-    ws.alive = false;
-    ws.ping();
   }
-}, 15_000).unref();
+}
 
-setInterval(() => {
-  const now = Date.now();
-  for (const [code, room] of rooms) {
-    room.tick(now);
-    const hasSockets = room.connectedSeats().length > 0 || room.observers.size > 0;
-    if (!hasSockets && now - room.lastActivity > ROOM_IDLE_MS) rooms.delete(code);
+function broadcast(room, obj, except = null) {
+  for (const s of room.seats.values()) {
+    if (s.ws && s.ws !== except) send(s.ws, obj)
   }
-}, 1000 / HOUSEKEEPING_HZ).unref();
+}
+
+function roomMsg(room, event) {
+  broadcast(room, { t: 'room', build: BUILD, room: roomState(room, event) })
+}
+
+function pushChat(room, msg) {
+  room.chat.push(msg)
+  if (room.chat.length > 80) room.chat.splice(0, room.chat.length - 80)
+}
+
+function systemChat(room, text) {
+  const msg = { from: 'SYSTEM', text, at: Date.now(), kind: 'system' }
+  pushChat(room, msg)
+  broadcast(room, { t: 'chat', build: BUILD, msg })
+}
+
+function leaderboardPush(name, score, kills) {
+  const entry = { name: String(name).slice(0, 16), score: Math.max(0, Math.floor(score) || 0), kills: Math.max(0, Math.floor(kills) || 0), at: Date.now() }
+  leaderboard.push(entry)
+  leaderboard.sort((a, b) => b.score - a.score || a.at - b.at)
+  if (leaderboard.length > 50) leaderboard.length = 50
+}
+
+function checkOrigin(req) {
+  const origin = req.headers.origin
+  if (!origin) return true // non-browser clients (tests, health checks)
+  if (ALLOWED_ORIGINS.has(origin)) return true
+  const host = req.headers.host
+  try {
+    return new URL(origin).host === host
+  } catch {
+    return false
+  }
+}
+
+function seatByResume(room, token) {
+  for (const s of room.seats.values()) if (s.resume === token) return s
+  return null
+}
+
+function attachSeat(room, ws, seat) {
+  if (seat.ws && seat.ws !== ws) {
+    try {
+      seat.ws.close(4001, 'resumed elsewhere')
+    } catch {}
+  }
+  seat.ws = ws
+  seat.connected = true
+  seat.lastSeen = Date.now()
+  ws.__seat = seat
+  ws.__room = room
+}
+
+function detachSeat(seat) {
+  seat.ws = null
+  seat.connected = false
+  seat.disconnectedAt = Date.now()
+  if (seat.vehicle) seat.vehicle = null
+}
+
+function startMatch(room) {
+  room.phase = 'countdown'
+  room.phaseEndsAt = Date.now() + 4000
+  room.dropDeadline = Date.now() + 4000 + 14_000
+  for (const s of room.seats.values()) {
+    s.kills = 0
+    s.deaths = 0
+    s.alive = true
+    s.pose = null
+    s.vehicle = null
+  }
+  stats.matches += 1
+  roomMsg(room, { kind: 'match_start' })
+  systemChat(room, '경기가 시작됩니다! 북한 영공 침투 — 전투기 폭발, [F]로 낙하산을 펼쳐라!')
+}
+
+function endMatch(room, reason) {
+  if (room.phase === 'ended') return
+  room.phase = 'ended'
+  room.phaseEndsAt = Date.now() + 6000
+  let best = null
+  for (const s of room.seats.values()) {
+    leaderboardPush(s.name, s.kills * 100 - s.deaths * 25, s.kills)
+    if (!best || s.kills > best.kills) best = s
+  }
+  room.winner = best ? { id: best.id, name: best.name, kills: best.kills } : null
+  roomMsg(room, { kind: 'match_end', reason: reason || 'frag_limit' })
+  systemChat(room, `경기 종료! 우승: ${room.winner ? room.winner.name : '없음'}`)
+}
+
+function refereeTick(room) {
+  const now = Date.now()
+  if (room.phase === 'countdown' && now >= room.phaseEndsAt) {
+    room.phase = 'live'
+    room.phaseEndsAt = 0
+    roomMsg(room, { kind: 'drop_start' })
+  }
+  if (room.phase === 'live') {
+    // Drop deadline: anyone still falling without a chute event dies by the fall.
+    if (room.dropDeadline && now >= room.dropDeadline) {
+      room.dropDeadline = 0
+      for (const s of room.seats.values()) {
+        if (s.connected && s.alive && s.pose && s.pose.falling && !s.pose.chute) {
+          s.alive = false
+          s.deaths += 1
+          broadcast(room, { t: 'kill', build: BUILD, killer: null, victim: s.id, weapon: 'FALL', at: now })
+          systemChat(room, `${s.name} 낙하산을 펴지 못해 추락사…`)
+        }
+      }
+      roomMsg(room, { kind: 'drop_resolved' })
+    }
+    const fragLimit = room.settings.fragLimit || 20
+    for (const s of room.seats.values()) {
+      if (s.kills >= fragLimit) {
+        endMatch(room, 'frag_limit')
+        break
+      }
+    }
+    const connectedSeats = [...room.seats.values()].filter(s => s.connected)
+    const alive = connectedSeats.filter(s => s.alive)
+    if (alive.length === 1 && connectedSeats.length > 1) {
+      endMatch(room, 'last_alive')
+    }
+  }
+  if (room.phase === 'ended' && now >= room.phaseEndsAt) {
+    room.phase = 'lobby'
+    room.winner = null
+    for (const s of room.seats.values()) s.alive = true
+    roomMsg(room, { kind: 'lobby' })
+  }
+}
+
+function handleMessage(room, seat, ws, msg) {
+  const now = Date.now()
+  room.lastActive = now
+  seat.lastSeen = now
+  switch (msg.t) {
+    case 'ping':
+      send(ws, { t: 'pong', build: BUILD, echo: msg.echo ?? null, at: now })
+      return
+    case 'pose': {
+      if (room.phase !== 'live' && room.phase !== 'countdown') return
+      const p = msg.pose || {}
+      const num = (v, d = 0) => (Number.isFinite(v) ? v : d)
+      const pose = {
+        x: Math.max(-POSE_BOUND, Math.min(POSE_BOUND, num(p.x))),
+        y: Math.max(-100, Math.min(2000, num(p.y))),
+        z: Math.max(-POSE_BOUND, Math.min(POSE_BOUND, num(p.z))),
+        yaw: num(p.yaw),
+        pitch: num(p.pitch),
+        vx: Math.max(-120, Math.min(120, num(p.vx))),
+        vz: Math.max(-120, Math.min(120, num(p.vz))),
+        falling: !!p.falling,
+        chute: !!p.chute,
+        driving: !!p.driving,
+        seq: Math.floor(num(p.seq)),
+        at: now,
+      }
+      if (seat.lastPoseSeq !== undefined && pose.seq <= seat.lastPoseSeq) return
+      seat.lastPoseSeq = pose.seq
+      seat.pose = pose
+      if (msg.vehicle && typeof msg.vehicle === 'object') {
+        seat.vehicle = { kind: String(msg.vehicle.kind || 'jeep').slice(0, 12), speed: Math.max(-60, Math.min(60, num(msg.vehicle.speed))) }
+      } else if (!pose.driving) seat.vehicle = null
+      broadcast(room, { t: 'pose', build: BUILD, seat: seat.id, pose, vehicle: seat.vehicle }, ws)
+      return
+    }
+    case 'chat': {
+      const text = String(msg.text || '').trim().slice(0, 300)
+      if (!text) return
+      const m = { from: seat.name, fromId: seat.id, admin: seat.admin, sponsor: seat.sponsor, text, at: now, kind: 'chat' }
+      pushChat(room, m)
+      broadcast(room, { t: 'chat', build: BUILD, msg: m })
+      return
+    }
+    case 'voice': {
+      // WebRTC signalling relay: offer/answer/candidate between seats in the same room.
+      if (!['offer', 'answer', 'candidate'].includes(msg.kind)) return
+      const to = room.seats.get(msg.to)
+      if (!to || !to.ws || to.id === seat.id) return
+      send(to.ws, { t: 'voice', build: BUILD, from: seat.id, kind: msg.kind, payload: msg.payload ?? null })
+      return
+    }
+    case 'ready': {
+      seat.ready = !!msg.ready
+      roomMsg(room, { kind: 'ready' })
+      return
+    }
+    case 'start': {
+      if (room.hostId !== seat.id && !seat.admin) {
+        send(ws, { t: 'error', build: BUILD, code: 'not_host' })
+        return
+      }
+      if (room.phase === 'lobby') startMatch(room)
+      return
+    }
+    case 'settings': {
+      if (room.hostId !== seat.id && !seat.admin) return
+      const s = msg.settings || {}
+      if (Number.isFinite(s.fragLimit)) room.settings.fragLimit = Math.max(1, Math.min(100, Math.floor(s.fragLimit)))
+      if (Number.isFinite(s.aiCount)) room.settings.aiCount = Math.max(0, Math.min(40, Math.floor(s.aiCount)))
+      if (Number.isFinite(s.mapSeed)) room.settings.mapSeed = Math.floor(s.mapSeed)
+      if (Number.isFinite(s.mapSize)) room.settings.mapSize = Math.max(400, Math.min(4000, Math.floor(s.mapSize)))
+      if (typeof s.mode === 'string') room.settings.mode = s.mode.slice(0, 16)
+      if (typeof s.difficulty === 'string' && ['easy', 'normal', 'hard', 'nightmare'].includes(s.difficulty)) room.settings.difficulty = s.difficulty
+      roomMsg(room, { kind: 'settings' })
+      return
+    }
+    case 'kill': {
+      // Referee: validate killer/victim seats, distance from last poses when available.
+      const victim = room.seats.get(msg.victim)
+      if (!victim || !victim.alive) return
+      if (seat.pose && victim.pose) {
+        const d = Math.hypot(seat.pose.x - victim.pose.x, seat.pose.y - victim.pose.y, seat.pose.z - victim.pose.z)
+        if (d > 900) return // impossible shot — drop it
+      }
+      victim.alive = false
+      victim.deaths += 1
+      seat.kills += 1
+      stats.kills += 1
+      broadcast(room, { t: 'kill', build: BUILD, killer: seat.id, victim: victim.id, weapon: String(msg.weapon || 'M4').slice(0, 16), headshot: !!msg.headshot, at: now })
+      roomMsg(room, { kind: 'kill' })
+      return
+    }
+    case 'died': {
+      if (!seat.alive) return
+      seat.alive = false
+      seat.deaths += 1
+      const killer = room.seats.get(msg.killer)
+      if (killer && killer.id !== seat.id) {
+        killer.kills += 1
+        stats.kills += 1
+      }
+      broadcast(room, { t: 'kill', build: BUILD, killer: msg.killer ?? null, victim: seat.id, weapon: String(msg.weapon || 'FALL').slice(0, 16), at: now }, ws)
+      roomMsg(room, { kind: 'death' })
+      return
+    }
+    case 'respawn': {
+      seat.alive = true
+      roomMsg(room, { kind: 'respawn' })
+      return
+    }
+    case 'admin': {
+      if (!seat.admin) {
+        send(ws, { t: 'error', build: BUILD, code: 'forbidden' })
+        return
+      }
+      handleAdmin(room, seat, ws, msg)
+      return
+    }
+  }
+}
+
+function resolveSeats(room, target) {
+  const key = String(target ?? '').trim()
+  if (!key || key === 'all' || key === '전체' || key === '*') return [...room.seats.values()]
+  const byId = room.seats.get(key)
+  if (byId) return [byId]
+  const byName = [...room.seats.values()].filter(s => s.name === key)
+  return byName.length ? byName : []
+}
+
+function handleAdmin(room, seat, ws, msg) {
+  const action = msg.action
+  if (action === 'broadcast') {
+    const text = String(msg.text || '').slice(0, 400)
+    if (text) {
+      broadcast(room, { t: 'announce', build: BUILD, text, at: Date.now() })
+      systemChat(room, `📢 ${text}`)
+    }
+  } else if (action === 'overlay') {
+    broadcast(room, { t: 'overlay', build: BUILD, text: String(msg.text || '').slice(0, 400) })
+  } else if (action === 'kick') {
+    for (const target of resolveSeats(room, msg.target)) {
+      if (target.ws) target.ws.close(4003, 'kicked by admin')
+    }
+  } else if (action === 'ban') {
+    for (const target of resolveSeats(room, msg.target)) {
+      bans.add(target.id)
+      bans.add(target.name)
+      if (target.ws) target.ws.close(4004, 'banned by admin')
+    }
+  } else if (action === 'spawn_vehicle') {
+    broadcast(room, { t: 'spawn_vehicle', build: BUILD, kind: String(msg.kind || 'jeep'), at: seat.pose ? { x: seat.pose.x + 4, y: seat.pose.y, z: seat.pose.z + 2 } : null })
+  } else if (action === 'add_ai') {
+    const n = Math.max(1, Math.min(20, Math.floor(msg.count) || 1))
+    room.settings.aiCount = Math.max(0, Math.min(40, (room.settings.aiCount || 0) + n))
+    broadcast(room, { t: 'add_ai', build: BUILD, count: n })
+    systemChat(room, `관리자 AI ${n}명 투입`)
+  } else if (action === 'set_sponsor') {
+    const targets = resolveSeats(room, msg.target)
+    const badge = String(msg.text || '').slice(0, 40) || null
+    for (const target of targets) target.sponsor = badge
+    if (targets.length) roomMsg(room, { kind: 'sponsor' })
+  } else if (action === 'sponsor_pop') {
+    const everyOne = msg.all === true || msg.all === 'true' || !String(msg.target || '').trim()
+    const targets = everyOne ? [...room.seats.values()] : resolveSeats(room, msg.target || msg.name)
+    const displayName = String(msg.name || targets[0]?.name || seat.name || '후원자').slice(0, 24)
+    const text = String(msg.text || '후원 감사합니다!').slice(0, 120)
+    if (everyOne) {
+      broadcast(room, { t: 'sponsor_pop', build: BUILD, name: displayName, text, all: true })
+    } else {
+      for (const target of targets) {
+        if (target.ws) send(target.ws, { t: 'sponsor_pop', build: BUILD, name: displayName, text, all: false })
+      }
+      if (!targets.length) broadcast(room, { t: 'sponsor_pop', build: BUILD, name: displayName, text, all: false })
+    }
+    systemChat(room, `🎉 후원 팝업: ${displayName} — ${text}`)
+  } else if (action === 'set_difficulty') {
+    const d = String(msg.difficulty || 'normal')
+    if (['easy', 'normal', 'hard', 'nightmare'].includes(d)) {
+      room.settings.difficulty = d
+      roomMsg(room, { kind: 'settings' })
+      systemChat(room, `AI 난이도: ${d}`)
+    }
+  } else if (action === 'start') {
+    if (room.phase === 'lobby') startMatch(room)
+  } else if (action === 'end') {
+    endMatch(room, 'admin')
+  }
+  void ws
+}
+
+// ─── HTTP (health, admin REST, optional static client) ─────────────────────
+const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.glb': 'model/gltf-binary', '.hdr': 'application/octet-stream', '.mp3': 'audio/mpeg', '.wav': 'audio/wav' }
+
+function json(res, code, obj) {
+  const body = JSON.stringify(obj)
+  res.writeHead(code, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) })
+  res.end(body)
+}
+
+function adminStats() {
+  let players = 0
+  for (const r of rooms.values()) for (const s of r.seats.values()) if (s.connected) players += 1
+  return {
+    build: BUILD,
+    uptimeMs: Date.now() - stats.startedAt,
+    rooms: rooms.size,
+    players,
+    connections: connections.size,
+    peakConnections: stats.peakConns,
+    matches: stats.matches,
+    kills: stats.kills,
+    banned: [...bans],
+    leaderboard: leaderboard.slice(0, 20),
+    roomList: [...rooms.values()].map(r => ({
+      code: r.code,
+      phase: r.phase,
+      players: [...r.seats.values()].filter(s => s.connected).length,
+      host: r.seats.get(r.hostId)?.name || null,
+      settings: r.settings,
+    })),
+  }
+}
+
+const httpServer = createServer((req, res) => {
+  const url = new URL(req.url || '/', 'http://localhost')
+  const path = url.pathname
+  if (path === '/healthz') return json(res, 200, { ok: true, build: BUILD })
+  if (path === '/api/stats') return json(res, 200, adminStats())
+  if (path === '/api/leaderboard') return json(res, 200, { build: BUILD, leaderboard: leaderboard.slice(0, 20) })
+  if (path.startsWith('/api/admin/')) {
+    const token = req.headers['x-admin-token'] || url.searchParams.get('token') || ''
+    if (token !== ADMIN_TOKEN) return json(res, 403, { ok: false, error: 'forbidden' })
+    if (path === '/api/admin/stats') return json(res, 200, adminStats())
+    if (path === '/api/admin/rooms') return json(res, 200, { rooms: adminStats().roomList })
+    if (path === '/api/admin/bans' && req.method === 'GET') return json(res, 200, { bans: [...bans] })
+    if (path === '/api/admin/bans' && req.method === 'POST') {
+      let body = ''
+      req.on('data', c => (body += c))
+      req.on('end', () => {
+        try {
+          const v = JSON.parse(body || '{}')
+          if (v.id) bans.add(String(v.id))
+          if (v.name) bans.add(String(v.name))
+          if (v.remove && v.id) bans.delete(String(v.id))
+          json(res, 200, { ok: true, bans: [...bans] })
+        } catch {
+          json(res, 400, { ok: false })
+        }
+      })
+      return
+    }
+    return json(res, 404, { ok: false })
+  }
+  if (STATIC_ROOT && req.method === 'GET') {
+    const rel = path === '/' ? '/index.html' : path === '/admin' ? '/index.html' : path
+    const file = normalize(join(STATIC_ROOT, rel))
+    if (!file.startsWith(normalize(STATIC_ROOT)) || !existsSync(file)) {
+      // SPA fallback for client routes such as /admin.
+      const index = join(STATIC_ROOT, 'index.html')
+      if (existsSync(index)) {
+        res.writeHead(200, { 'Content-Type': 'text/html' })
+        res.end(readFileSync(index))
+        return
+      }
+      return json(res, 404, { ok: false })
+    }
+    const ext = extname(file)
+    res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' })
+    res.end(readFileSync(file))
+    return
+  }
+  json(res, 404, { ok: false })
+})
+
+const wss = new WebSocketServer({ noServer: true, maxPayload: MAX_MSG })
+httpServer.on('upgrade', (req, socket, head) => {
+  const url = new URL(req.url || '/', 'http://localhost')
+  if (url.pathname !== '/ws') {
+    socket.destroy()
+    return
+  }
+  if (!checkOrigin(req)) {
+    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n')
+    socket.destroy()
+    return
+  }
+  if (connections.size >= MAX_CONNS) {
+    socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n')
+    socket.destroy()
+    return
+  }
+  wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws, req))
+})
+
+wss.on('connection', (ws, req) => {
+  connections.add(ws)
+  stats.peakConns = Math.max(stats.peakConns, connections.size)
+  const url = new URL(req.url || '/', 'http://localhost')
+  const wantRoom = (url.searchParams.get('room') || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8)
+  const resume = url.searchParams.get('resume') || ''
+  const name = (url.searchParams.get('name') || 'PLAYER').slice(0, 16)
+  const adminToken = url.searchParams.get('admin') || ''
+  const isAdmin = adminToken === ADMIN_TOKEN
+  const playerId = url.searchParams.get('playerId') || ''
+  const color = (url.searchParams.get('color') || '#ffd35c').slice(0, 12)
+
+  if (bans.has(playerId) || bans.has(name)) {
+    send(ws, { t: 'error', build: BUILD, code: 'banned' })
+    ws.close(4004, 'banned')
+    return
+  }
+
+  let room = wantRoom ? rooms.get(wantRoom) : null
+  let seat = null
+  if (room && resume) seat = seatByResume(room, resume)
+  if (!room) {
+    if (rooms.size >= MAX_ROOMS) {
+      send(ws, { t: 'error', build: BUILD, code: 'server_full' })
+      ws.close(1013, 'full')
+      return
+    }
+    room = newRoom(null)
+    seat = {
+      id: randomUUID().slice(0, 8),
+      resume: randomUUID(),
+      name,
+      admin: isAdmin,
+      sponsor: isAdmin ? '관리자' : null,
+      color,
+      ws: null,
+      connected: false,
+      ready: false,
+      kills: 0,
+      deaths: 0,
+      alive: true,
+      pose: null,
+      vehicle: null,
+      lastPoseSeq: -1,
+      lastSeen: Date.now(),
+    }
+    room.hostId = seat.id
+    room.seats.set(seat.id, seat)
+  } else {
+    if (room.seats.size >= MAX_SEATS && !seat) {
+      send(ws, { t: 'error', build: BUILD, code: 'room_full' })
+      ws.close(1013, 'room full')
+      return
+    }
+    if (!seat) {
+      seat = {
+        id: randomUUID().slice(0, 8),
+        resume: randomUUID(),
+        name,
+        admin: isAdmin,
+        sponsor: isAdmin ? '관리자' : null,
+        color,
+        ws: null,
+        connected: false,
+        ready: false,
+        kills: 0,
+        deaths: 0,
+        alive: true,
+        pose: null,
+        vehicle: null,
+        lastPoseSeq: -1,
+        lastSeen: Date.now(),
+      }
+      room.seats.set(seat.id, seat)
+    } else {
+      seat.name = name || seat.name
+      seat.admin = seat.admin || isAdmin
+    }
+  }
+  attachSeat(room, ws, seat)
+  send(ws, {
+    t: 'welcome',
+    build: BUILD,
+    room: room.code,
+    seatId: seat.id,
+    resumeToken: seat.resume,
+    isHost: room.hostId === seat.id,
+    admin: seat.admin,
+    rules: { fragLimit: room.settings.fragLimit, mapSeed: room.settings.mapSeed, mapSize: room.settings.mapSize, aiCount: room.settings.aiCount, mode: room.settings.mode, difficulty: room.settings.difficulty || 'normal' },
+    roomState: roomState(room),
+    chat: room.chat.slice(-30),
+  })
+  roomMsg(room, { kind: 'join', seat: seat.id })
+  systemChat(room, `${seat.name} 입장`)
+
+  const pingTimer = setInterval(() => {
+    if (ws.readyState === 1) {
+      try {
+        ws.ping()
+      } catch {}
+    }
+  }, 25_000)
+
+  ws.on('message', raw => {
+    let msg
+    try {
+      msg = JSON.parse(raw.toString())
+    } catch {
+      return
+    }
+    if (!msg || typeof msg !== 'object' || typeof msg.t !== 'string') return
+    const now = Date.now()
+    seat.__msgWindow = seat.__msgWindow || []
+    seat.__msgWindow.push(now)
+    while (seat.__msgWindow.length && now - seat.__msgWindow[0] > 1000) seat.__msgWindow.shift()
+    if (seat.__msgWindow.length > 400) return
+    handleMessage(room, seat, ws, msg)
+  })
+  ws.on('close', () => {
+    clearInterval(pingTimer)
+    connections.delete(ws)
+    if (seat.ws === ws) detachSeat(seat)
+    roomMsg(room, { kind: 'leave', seat: seat.id })
+  })
+  ws.on('error', () => {
+    connections.delete(ws)
+  })
+})
+
+// Periodic referee + housekeeping.
+setInterval(() => {
+  const now = Date.now()
+  for (const room of [...rooms.values()]) {
+    refereeTick(room)
+    // Drop seats whose resume grace expired.
+    for (const s of [...room.seats.values()]) {
+      if (!s.connected && s.disconnectedAt && now - s.disconnectedAt > RESUME_GRACE_MS) {
+        room.seats.delete(s.id)
+        if (room.hostId === s.id) {
+          const next = [...room.seats.values()][0]
+          room.hostId = next ? next.id : null
+        }
+        roomMsg(room, { kind: 'expire', seat: s.id })
+      }
+    }
+    if (room.seats.size === 0 && now - room.lastActive > ROOM_IDLE_MS) rooms.delete(room.code)
+    else if (room.seats.size === 0 && now - room.createdAt > 60_000) rooms.delete(room.code)
+  }
+}, 500)
 
 httpServer.listen(PORT, HOST, () => {
-  console.log(JSON.stringify({ marker: MARKER, status: 'listening', host: HOST, port: httpServer.address().port, staticRoot: STATIC_ROOT }));
-});
+  const actualPort = httpServer.address()?.port ?? PORT
+  console.log(JSON.stringify({ service: 'ironrift', build: BUILD, port: actualPort, host: HOST, staticRoot: STATIC_ROOT || null }))
+})
 
-for (const signal of ['SIGINT', 'SIGTERM']) {
-  process.on(signal, () => {
-    for (const room of rooms.values()) {
-      for (const side of SEATS) room.seats[side].socket?.close(1012, 'server restart');
-      for (const observer of room.observers) observer.close(1012, 'server restart');
-    }
-    httpServer.close(() => process.exit(0));
-    setTimeout(() => process.exit(1), 3000).unref();
-  });
-}
+export { adminStats }

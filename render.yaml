@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: ironrift
+    runtime: node
+    plan: free
+    buildCommand: pnpm install && pnpm --dir server install && pnpm build
+    startCommand: STATIC_ROOT=./dist node server/authoritative_server.mjs
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: ADMIN_TOKEN
+        generateValue: true
+      - key: STATIC_ROOT
+        value: ./dist

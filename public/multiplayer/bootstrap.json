@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "build": "ring-out-v2",
-  "signalingUrl": "",
+  "build": "ironrift-v1",
+  "signalingUrl": "/ws",
   "iceTransportPolicy": "all"
 }

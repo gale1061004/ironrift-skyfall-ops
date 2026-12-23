@@ -6,15 +6,17 @@
   "scripts": {
     "dev": "vite",
     "dev:server": "pnpm --dir server start",
-    "build": "tsc --noEmit && vite build && node scripts/check-size.mjs",
+    "build": "node scripts/manus-game-sharing/build.mjs",
     "preview": "vite preview --port 4173 --strictPort",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:server": "pnpm --dir server test",
-    "smoke": "node scripts/smoke.mjs"
+    "smoke": "node scripts/smoke.mjs",
+    "manus:build-source": "tsc --noEmit && vite build && node scripts/check-size.mjs"
   },
   "dependencies": {
-    "three": "^0.186.1"
+    "three": "^0.186.1",
+    "@dimforge/rapier3d-compat": "^0.21.0"
   },
   "devDependencies": {
     "@types/three": "^0.186.0",

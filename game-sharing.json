@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 2,
+  "assets": {
+    "og": "assets/share/og.png",
+    "favicon": "assets/share/favicon.png"
+  },
+  "title": "Iron Rift Skyfall Ops",
+  "description": "북한 영공 침투 강하로 시작하는 Three.js 브라우저 FPS. 1600m 전장, 자기장, 차량, AI 대전과 최대 16인 멀티플레이(음성채팅)를 지원합니다. F로 낙하산을 펴야 살아남습니다.",
+  "defaultCaptions": {
+    "x": "Iron Rift Skyfall Ops — 전투기 폭발 뒤 낙하산으로 강하하는 브라우저 FPS. M키 전체지도, 자기장, 차량, 16인 멀티와 음성채팅까지.",
+    "facebook": "Iron Rift Skyfall Ops는 Three.js로 만든 브라우저 FPS입니다. 북한 침투 강하 연출, 넓은 전장, 운전 가능한 차량, AI 대전, 최대 16인 멀티플레이와 음성채팅을 지원합니다.",
+    "reddit": "Iron Rift Skyfall Ops: a Three.js browser FPS with a parachute drop intro (press F!), a 1600m battlefield, shrinking zone, drivable vehicles, AI battles and 16-player multiplayer with voice chat.",
+    "discord": "Iron Rift Skyfall Ops 브라우저 FPS. 강하 연출부터 자기장, 차량, AI 대전, 16인 멀티+음성채팅까지 한 번에!"
+  }
+}

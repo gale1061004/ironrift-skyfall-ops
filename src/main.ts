@@ -1,236 +1,494 @@
 import './styles/main.css'
 import { Audio } from './engine/audio'
-import { I18n, resolveLocale } from './engine/i18n'
+import { I18n } from './engine/i18n'
 import { Input } from './engine/input'
 import { GameLoop } from './engine/loop'
 import { SAVE_KEY, SaveStore, type SaveData } from './engine/save'
-import { stickToWorld } from './game/camera'
-import type { Game } from './game/game'
-import { bootstrapUrl, Connection } from './net/connection'
-import { BUILD, decode, generateRoom, parseEnvelope } from './net/protocol'
-import { inviteUrl, loadResume, resolveRoom, socketUrl, storeResume, writeRoom } from './net/session'
-import { TouchControls } from './ui/touch'
-import { Ui, type NetStatus } from './ui/ui'
+import type { Game, GameMode, WarMode } from './game/game'
+import type { VehicleKind } from './game/vehicles'
+import { NetClient, type NetRoomState } from './net/client'
+import { RemoteRenderer } from './net/remotes'
+import { Ui } from './ui/ui'
 
-/** The own ball is published at 30 Hz, and at most every 16 ms right after a bump or the edge. */
-const POSE_INTERVAL_MS = 33
-const POSE_URGENT_MS = 16
-/** A ping per second measures latency and keeps a quiet room's connection active. */
-const PING_INTERVAL_MS = 1000
-const MAX_LATENCY_MS = 1000
-
+/**
+ * Boot flow (staged streaming):
+ *  1. The loading screen (with its painted backdrop) shows immediately.
+ *  2. Code, Rapier WASM, the arena library and Stage 1 (rifle, shotgun, robot rig, VFX atlases,
+ *     core SFX) load in parallel — exactly what the title screen and Wave 1 need.
+ *  3. Title screen appears. Stages 2–4 (drones, heavies, boss) stream in the background one file at
+ *     a time, pausing whenever combat heats up (many enemies/particles or rising frame time).
+ *     Before a wave needs a stage, the game calls ensure(), which jumps it to the front.
+ */
 async function boot(): Promise<void> {
   const canvas = document.querySelector<HTMLCanvasElement>('#game')!
   const firstRun = safeGet(SAVE_KEY) === null
   const save = new SaveStore()
-
-  const i18n = new I18n(resolveLocale(save.data.locale, navigator.languages))
+  const i18n = new I18n()
   const input = new Input(canvas)
   const audio = new Audio()
   let game: Game | undefined
-  let room = resolveRoom()
-  let status: NetStatus = 'connecting'
-  // From Play Online until Leave. The HUD, menu and pause depend on this, not on `welcome`,
-  // so connection failures before the first welcome still show their status and an exit.
-  let active = false
-  let welcomed = false
-  let lastSeq = -1
-  let poseSeq = 0
-  let lastPoseAt = 0
-  let lastPingAt = 0
-  /** Smoothed one-way latency to the server, in seconds (half the ping round trip). */
-  let latency = -1
-
+  let lockLostAt = 0
   const applySettings = (d: SaveData) => {
+    input.sensitivity = d.sensitivity
+    input.invertY = d.invertY
     audio.setVolumes(d.musicVolume, d.sfxVolume, d.muted)
-    if (game) game.reducedMotion = d.reducedMotion
+    if (game) {
+      game.reducedMotion = d.reducedMotion
+      game.fovSetting = d.fov
+    }
   }
-
-  const connection = new Connection({
-    state: state => {
-      if (state === 'unavailable') status = 'unavailable'
-      else if ((state === 'discovering' || state === 'connecting') && status !== 'reconnecting') status = 'connecting'
-    },
-    text: text => receive(text),
-    lost: code => {
-      welcomed = false
-      // 4001: this seat was resumed in another tab. Retrying would steal it back.
-      if (code === 4001) {
-        connection.stop()
-        status = 'replaced'
-        return
+  // ─── multiplayer state ───────────────────────────────────────────────
+  const storedName = safeGet('ironrift:name') || save.data.playerName || 'PLAYER'
+  const playerId = safeGet('ironrift:playerId') || (() => {
+    const id = `p-${Math.random().toString(36).slice(2, 10)}`
+    try { localStorage.setItem('ironrift:playerId', id) } catch {}
+    return id
+  })()
+  let adminToken = safeGet('ironrift:admin') || ''
+  let myName = storedName
+  let myColor = safeGet('ironrift:color') || '#ffd35c'
+  let net: NetClient | null = null
+  let remotes: RemoteRenderer | null = null
+  let chatHeld = false
+  const isAdminPath = location.pathname.replace(/\/$/, '') === '/admin'
+  const urlRoom = new URLSearchParams(location.search).get('room')?.toUpperCase() || ''
+  const applyRoomState = (rs: NetRoomState) => {
+    const seats = Object.values(rs.seats || {})
+    const names = seats.map(s => `${s.name}${s.sponsor ? ` (${s.sponsor})` : ''}${s.admin ? ' 👑' : ''} · ${s.kills}킬`).join('\n')
+    ui.setLobbyRoom(rs.code, names || '참가자 없음')
+    ui.setLobbyStatus(`방 ${rs.code} · ${rs.phase}${rs.hostId && net && rs.hostId === net.seatId ? ' · 당신은 방장입니다' : ''}`)
+    if (net?.admin) ui.setAdminStatus(`관리자 로그인됨 · 방 ${rs.code} · ${seats.filter(s => s.connected).length}명 접속`)
+  }
+  const handleAdminIntent = (action: string, payload: Record<string, unknown> = {}) => {
+    if (action === '__join_room__') {
+      const code = String(payload.code || '').toUpperCase()
+      if (!code) return
+      if (!net) {
+        net = makeNet()
       }
-      // 1013: the room already has its maximum number of spectators.
-      if (code === 1013) {
-        connection.stop()
-        status = 'full'
-        return
+      net.setOpts({ name: myName, color: myColor, playerId, adminToken })
+      void net.connect(code)
+      ui.setLobbyStatus(`방 ${code} 참가 시도 중…`)
+      return
+    }
+    if (action === '__leave_room__') {
+      net?.disconnect()
+      net = null
+      game?.clearRemotePlayers()
+      ui.setLobbyRoom('', '')
+      ui.setLobbyStatus('서버에 연결되지 않음')
+      return
+    }
+    if (action === '__host_start__') {
+      net?.startMatch()
+      return
+    }
+    if (action === '__admin_login__') {
+      adminToken = String(payload.token || '')
+      try { localStorage.setItem('ironrift:admin', adminToken) } catch {}
+      ui.setAdminStatus(adminToken ? '관리자 토큰 저장됨 — 방에 참가하면 관리자 권한이 적용됩니다' : '토큰 없음')
+      if (!net) net = makeNet()
+      net.setOpts({ name: myName, color: myColor, playerId, adminToken })
+      void net.connect(net.room || urlRoom)
+      return
+    }
+    if (action === '__admin_logout__') {
+      adminToken = ''
+      try { localStorage.removeItem('ironrift:admin') } catch {}
+      net?.disconnect()
+      net = null
+      ui.setAdminStatus('관리자 로그아웃')
+      return
+    }
+    if (action === '__regen_map__') {
+      const size = Number(payload.size) || 1600
+      const seed = Number(payload.seed) || 20261223
+      const mountain = Number(payload.mountain) || 1
+      const townDensity = Number(payload.townDensity) || 1
+      if (game) {
+        game.regenerateMap({ size, seed, mountain, waterLevel: game.mapParams.waterLevel, townDensity, roadCount: game.mapParams.roadCount })
+        ui.showOverlayText(`새 맵 생성: ${size}m · 시드 ${seed}`)
       }
-      status = 'reconnecting'
-    },
-  })
-
-  const reject = (value: NetStatus) => {
-    connection.stop()
-    welcomed = false
-    status = value
-  }
-
-  const receive = (text: string) => {
-    const g = game
-    if (!g) return
-    const envelope = parseEnvelope(text)
-    if (envelope?.room === room && typeof envelope.marker === 'string' && envelope.marker !== BUILD) {
-      reject('update')
+      net?.updateSettings({ mapSeed: seed, mapSize: size })
       return
     }
-    const message = decode(text, room, lastSeq)
-    if (!message) return
-    if (message.type === 'error') {
-      reject('error')
+    if (action === '__set_character__') {
+      const weapon = (['rifle', 'shotgun', 'rocket'].includes(String(payload.weapon)) ? String(payload.weapon) : 'rifle') as 'rifle' | 'shotgun' | 'rocket'
+      const armor = Math.max(50, Math.min(300, Number(payload.armor) || 150))
+      const speed = Math.max(0.7, Math.min(1.4, Number(payload.speed) || 1))
+      const color = String(payload.color || '#ffd35c')
+      myColor = color
+      try { localStorage.setItem('ironrift:color', color) } catch {}
+      if (game) {
+        game.loadout = { weapon, armor, speed, color }
+        game.applyLoadout()
+      }
+      ui.showOverlayText(`캐릭터 적용: ${weapon} · 방어구 ${armor} · 속도 x${speed}`)
       return
     }
-    connection.confirmActivity()
-    if (message.type === 'welcome') {
-      welcomed = true
-      lastSeq = -1
-      lastPingAt = 0
-      latency = -1
-      storeResume(room, connection.endpoint, message.resume_token)
-      g.welcome(message)
-      status = 'online'
-      audio.play('join')
-    } else if (!welcomed) {
+    if (action === '__set_nick__') {
+      const name = String(payload.name || '').trim().slice(0, 16)
+      if (!name) return
+      myName = name
+      try { localStorage.setItem('ironrift:name', name) } catch {}
+      save.update({ playerName: name })
+      if (game) game.playerName = name
+      if (!net) net = makeNet()
+      net.setOpts({ name: myName, color: myColor, playerId, adminToken })
+      void net.connect(net.room || urlRoom)
       return
-    } else if (message.type === 'room') {
-      lastSeq = message.seq
-      g.room(message, performance.now())
-    } else if (message.type === 'pose') {
-      g.pose(message, Math.max(latency, 0), performance.now())
-    } else if (message.type === 'hit') {
-      g.hit(message)
-    } else if (message.type === 'pong') {
-      const sample = (performance.now() - message.t) / 2000
-      if (sample >= 0 && sample <= MAX_LATENCY_MS / 1000) latency = latency < 0 ? sample : latency + (sample - latency) * 0.2
+    }
+    if (action === '__skin__') {
+      // High-quality AI skin prompt (site-owned generator): recolor the soldier/vehicle.
+      const hues = ['#ffd35c', '#ff5c78', '#58c8ff', '#5cff8a', '#c58cff', '#ffb040', '#4affd2', '#ffffff']
+      myColor = hues[Math.floor(Math.random() * hues.length)]
+      try { localStorage.setItem('ironrift:color', myColor) } catch {}
+      if (game) {
+        game.applySkin(myColor)
+      }
+      ui.showOverlayText('AI 스킨 생성 완료 — 캐릭터·차량에 적용되었습니다')
+      return
+    }
+    if (action === '__difficulty__') {
+      const d = (['easy', 'normal', 'hard', 'nightmare'].includes(String(payload.difficulty)) ? String(payload.difficulty) : 'normal') as 'easy' | 'normal' | 'hard' | 'nightmare'
+      game?.setDifficulty(d)
+      net?.updateSettings({ difficulty: d })
+      return
+    }
+    if (action === '__sponsor_pop__') {
+      // Local/demo sponsor pop (also sent to the room by the server when connected).
+      const who = String(payload.name || myName)
+      const amt = String(payload.text || '후원 감사합니다!')
+      ui.showSponsorPop(who, amt, payload.all === true || payload.all === 'true')
+      if (net?.connected) net.adminAction('sponsor_pop', payload)
+      return
+    }
+    // Server admin actions (broadcast/overlay/kick/ban/set_sponsor/spawn_vehicle/add_ai/start/end).
+    net?.adminAction(action, payload)
+    if (action === 'spawn_vehicle' && game) {
+      const kind = (['buggy', 'jeep', 'truck'].includes(String(payload.kind)) ? String(payload.kind) : 'jeep') as VehicleKind
+      game.adminSpawnVehicle(kind)
+    }
+    if (action === 'add_ai' && game) {
+      game.adminAddAi(Math.max(1, Math.min(20, Number(payload.count) || 1)))
     }
   }
-
-  const publish = (nowMs: number) => {
-    const g = game
-    if (!g || !welcomed) return
-    if (nowMs - lastPingAt >= PING_INTERVAL_MS && connection.send(JSON.stringify({ type: 'ping', t: Math.floor(nowMs) }))) lastPingAt = nowMs
-    // A contact goes out at once: the other owner applies its half when this arrives.
-    for (const hit of g.takeHits()) connection.send(JSON.stringify({ type: 'hit', ...hit }))
-    const pose = g.ownPose()
-    if (!pose || nowMs - lastPoseAt < (pose.urgent ? POSE_URGENT_MS : POSE_INTERVAL_MS)) return
-    const seq = poseSeq + 1
-    const lat = Math.min(Math.round(Math.max(latency, 0) * 1000), MAX_LATENCY_MS)
-    const { round, x, z, vx, vz } = pose
-    if (!connection.send(JSON.stringify({ type: 'pose', seq, round, x, z, vx, vz, lat }))) return
-    poseSeq = seq
-    lastPoseAt = nowMs
-    g.posted()
+  const makeNet = (): NetClient => {
+    const c = new NetClient(
+      {
+        onWelcome: info => {
+          ui.setLobbyStatus(`방 ${info.room} 참가 완료${info.isHost ? ' · 당신은 방장입니다' : ''}`)
+          if (info.admin) ui.setAdminStatus(`관리자 로그인됨 · 방 ${info.room}`)
+          if (game) {
+            game.playerName = myName
+          }
+          const rs = c.state
+          if (rs) applyRoomState(rs)
+        },
+        onRoom: rs => {
+          applyRoomState(rs)
+          const d = (rs.settings as { difficulty?: string })?.difficulty
+          if (d && ['easy', 'normal', 'hard', 'nightmare'].includes(d)) game?.setDifficulty(d as 'easy' | 'normal' | 'hard' | 'nightmare')
+        },
+        onChat: m => {
+          ui.appendChat(m.from || 'PLAYER', m.text || '', { admin: !!m.admin, sponsor: m.sponsor ?? null, system: m.kind === 'system' })
+        },
+        onKill: (killer, victim, weapon) => {
+          if (!game || !net) return
+          const kName = killer ? (net.state?.seats[killer]?.name ?? 'PLAYER') : 'WORLD'
+          const vName = victim === net.seatId ? 'YOU' : (net.state?.seats[victim]?.name ?? 'PLAYER')
+          ui.events.killfeed({
+            killer: kName,
+            victim: vName,
+            weapon,
+            headshot: false,
+            killerIsPlayer: killer === net.seatId,
+            victimIsPlayer: victim === net.seatId,
+            killerColor: killer ? (net.state?.seats[killer]?.color ?? '#ffd35c') : '#ccc',
+            victimColor: victim === net.seatId ? '#ffffff' : (net.state?.seats[victim]?.color ?? '#ccc'),
+          })
+          if (victim === net.seatId) {
+            // Remote death: respawn after a short delay handled by the server phase.
+            window.setTimeout(() => net?.reportRespawn(), 3000)
+          }
+        },
+        onAnnounce: text => ui.showAnnounce(text),
+        onOverlay: text => ui.showOverlayText(text),
+        onSponsorPop: (name, text, everyOne) => ui.showSponsorPop(name, text, everyOne),
+        onSpawnVehicle: (kind, at) => {
+          if (!game) return
+          const k = (['buggy', 'jeep', 'truck'].includes(kind) ? kind : 'jeep') as VehicleKind
+          void at
+          game.adminSpawnVehicle(k)
+        },
+        onAddAi: n => game?.adminAddAi(n),
+        onError: code => {
+          ui.setLobbyStatus(code === 'not_configured' ? '멀티플레이 서버가 설정되지 않았습니다 (bootstrap.json signalingUrl)' : `오류: ${code}`)
+          ui.events.message(code === 'not_configured' ? '멀티플레이 서버 미설정' : `오류: ${code}`, 'warn')
+        },
+        onConnection: connected => {
+          if (!connected) ui.setLobbyStatus('연결 끊김 — 재연결 시도 중…')
+        },
+      },
+      { name: myName, color: myColor, playerId, adminToken },
+    )
+    if (game) c.attachGame(game)
+    return c
   }
-
-  const play = (requested: string) => {
+  const startMatch = (mode?: GameMode) => {
     if (!game) return
-    room = requested || generateRoom()
-    writeRoom(room)
-    ui.setRoom(room)
     audio.unlock()
-    audio.startMusic()
-    welcomed = false
-    lastSeq = -1
-    status = 'connecting'
-    active = true
+    audio.retryMusic()
+    ui.resetHud()
+    game.start(mode ?? game.gameMode)
     ui.show('hud')
-    connection.discover(bootstrapUrl(location.href), BUILD, endpoint => socketUrl(endpoint, room, loadResume(room, endpoint)))
+    loop.resetAccumulator()
+    input.lockPointer()
   }
-
-  const ui = new Ui(i18n, save, audio, input, {
-    play,
-    menu: open => {
-      if (!active) return
-      ui.show(open ? 'menu' : 'hud')
+  const startWarzone = (mode: WarMode) => {
+    if (!game) return
+    audio.unlock()
+    audio.retryMusic()
+    ui.resetHud()
+    game.playerName = myName
+    game.startWarzone({ mode, aiCount: mode === 'ai' ? 14 : mode === 'multi' ? 8 : 0 })
+    ui.show('hud')
+    loop.resetAccumulator()
+    input.lockPointer()
+  }
+  const toggleVoice = async () => {
+    if (!net) net = makeNet()
+    if (game && !net.connected) net.attachGame(game)
+    if (net.voiceOn) {
+      net.disableVoice()
+      ui.setVoiceLabel(false)
+      ui.events.message('음성채팅 끔')
+      return
+    }
+    const ok = await net.enableVoice()
+    ui.setVoiceLabel(ok)
+    ui.events.message(ok ? '음성채팅 켜짐 — 방 참가자와 통화됩니다' : '마이크 권한이 거부되었습니다', ok ? 'good' : 'warn')
+  }
+  const pause = () => {
+    if (game?.mode !== 'playing' && game?.mode !== 'countdown') return
+    if (game.choosingPerk) return
+    game.pause()
+    ui.show('pause')
+    input.unlockPointer()
+  }
+  const resume = () => {
+    if (game?.mode !== 'paused') return
+    game.resume()
+    ui.show('hud')
+    loop.resetAccumulator()
+    if (!game.choosingPerk) input.lockPointer()
+  }
+  const pickPerk = (i: number) => {
+    if (!game?.choosingPerk) return
+    game.choosePerk(i)
+    if (game.mode === 'playing') input.lockPointer()
+  }
+  const ui = new Ui(i18n, save, audio, {
+    play: mode => startMatch(mode),
+    playWarzone: mode => startWarzone(mode),
+    openMultiplayer: () => {
+      ui.push('lobby')
+      if (!net) net = makeNet()
+      if (game) net.attachGame(game)
+      if (!net.connected) void net.connect(urlRoom)
+      else ui.setLobbyStatus(`방 ${net.room} 참가 중`)
     },
-    leave: () => {
-      connection.stop()
-      active = false
-      welcomed = false
-      game?.leave()
+    openAdmin: () => {
+      ui.push('admin')
+      if (adminToken) ui.setAdminStatus('관리자 토큰이 저장되어 있습니다')
+    },
+    chatSend: text => {
+      if (net?.connected) net.sendChat(text)
+      else ui.appendChat(myName, text)
+    },
+    chatOpen: open => {
+      chatHeld = open
+      if (open) input.unlockPointer()
+    },
+    adminAction: (action, payload) => handleAdminIntent(action, payload || {}),
+    toggleVoice: () => void toggleVoice(),
+    restart: () => startMatch(),
+    resume,
+    quit: () => {
+      game?.toTitle()
+      ui.resetHud()
       ui.show('title')
-    },
-    invite: () => {
-      const url = inviteUrl(room)
-      navigator.clipboard?.writeText(url).then(() => ui.copied(), () => window.prompt(i18n.t('hud.invite'), url))
-        ?? window.prompt(i18n.t('hud.invite'), url)
+      input.unlockPointer()
     },
     settings: patch => {
       const qualityChanged = patch.quality !== undefined && patch.quality !== save.data.quality
       save.update(patch)
       applySettings(save.data)
-      if (patch.locale) i18n.set(patch.locale)
-      if (qualityChanged) game?.setQuality(save.data.quality)
+      if (qualityChanged && game) {
+        game.renderer.applyQuality(save.data.quality)
+        game.setQuality()
+      }
     },
+    pickPerk,
   })
   ui.show('boot')
-  ui.setRoom(room)
   applySettings(save.data)
+  // Keep the spark layer and loading tips alive while the heavy modules download.
+  let bootRaf = 0
+  let bootLast = performance.now()
+  const bootTick = (now: number) => {
+    ui.tick(Math.min(0.05, (now - bootLast) / 1000))
+    bootLast = now
+    bootRaf = requestAnimationFrame(bootTick)
+  }
+  bootRaf = requestAnimationFrame(bootTick)
 
-  // Boot: the UI above is already on screen; three.js and the game load as a separate chunk
-  // behind the progress bar. Preload models/textures here too (engine/assets.ts).
-  let loaded = 0
-  const track = <T>(p: Promise<T>): Promise<T> => p.then(v => (ui.setBootProgress(0.1 + (++loaded / 3) * 0.9), v))
-  ui.setBootProgress(0.1)
-  const [{ Game }, { Renderer, suggestQuality }] = await Promise.all([
-    track(import('./game/game')),
-    track(import('./engine/renderer')),
-    track(document.fonts.ready),
+  const parts = { code: 0, library: 0, stage: 0 }
+  const progress = (label?: string) => ui.setBootProgress(0.04 + parts.code * 0.16 + parts.library * 0.5 + parts.stage * 0.3, label)
+  progress('INITIALISING RIFT')
+  const [{ Game }, { Renderer, suggestQuality }, physics, { Assets }, { loadLibrary }, { StageLoader }] = await Promise.all([
+    import('./game/game'),
+    import('./engine/renderer'),
+    import('./engine/physics'),
+    import('./engine/assets'),
+    import('./game/library'),
+    import('./game/stages'),
+    document.fonts.ready,
   ])
+  await physics.initPhysics()
+  parts.code = 1
+  progress('BUILDING ARENA')
   if (firstRun) {
     save.update({ quality: suggestQuality() })
     ui.refreshSettings()
   }
-
   const renderer = new Renderer(canvas, save.data.quality)
-  game = new Game(renderer, audio, {
-    event: kind => {
-      if (kind === 'round') ui.go()
+  const assets = new Assets()
+  const aniso = renderer.gl.capabilities.getMaxAnisotropy()
+  const loader = new StageLoader(assets, audio, aniso)
+  const [lib] = await Promise.all([
+    loadLibrary(assets, aniso, p => {
+      parts.library = p
+      progress()
+    }),
+    loader.boot(p => {
+      parts.stage = p
+      progress(p < 1 ? 'ARMING WAVE 1' : undefined)
+    }),
+  ])
+  progress('CALIBRATING OPTICS')
+  game = new Game(renderer, input, audio, lib, loader.staged, loader, {
+    ...ui.events,
+    perks: offer => {
+      ui.events.perks(offer)
+      // Free the cursor so the perk cards can be clicked; re-lock after the pick.
+      if (offer) input.unlockPointer()
+    },
+    perkChosen: i => ui.perkChosen(i),
+    ended: (match, summary) => {
+      input.unlockPointer()
+      ui.showResults(match, game!.standings(), summary)
     },
   })
-  game.reducedMotion = save.data.reducedMotion
+  applySettings(save.data)
+  const g = game
+  g.playerName = myName
+  // Remote soldier rendering + net callbacks into the live game.
+  remotes = new RemoteRenderer(g.scene)
+  if (!net) net = makeNet()
+  net.attachGame(g)
+  g.onLocalDeath = weapon => {
+    if (net?.connected) net.reportDeath(null, weapon)
+  }
+  g.onLanded = () => {
+    if (net?.connected) net.reportRespawn()
+  }
+  if (isAdminPath) {
+    ui.setAdminStatus(adminToken ? '관리자 토큰이 저장되어 있습니다' : '관리자 아님 — 토큰을 입력하세요')
+  }
+  if (urlRoom) {
+    ui.setLobbyStatus(`방 ${urlRoom} 참가 시도 중…`)
+    void net.connect(urlRoom)
+  }
   if (import.meta.env.DEV) {
-    const [{ registerGameTuning }, { tuning }] = await Promise.all([
-      import('../scripts/manus-tuning/adapter.js'), import('./game/tuning'),
-    ])
+    const [{ registerGameTuning }, { tuning }] = await Promise.all([import('../scripts/manus-tuning/adapter.js'), import('./game/tuning')])
     await registerGameTuning(tuning)
   }
-  const g = game
+  // Warm up shaders for every material present so the first explosion does not hitch.
+  renderer.gl.compile(g.scene, g.camera)
 
+  // Background streaming waits while the fight is heavy (enemy/VFX counts or slow frames).
+  let frameAvg = 16
+  loader.isBusy = () => g.isBusy() || frameAvg > 21 || document.hidden
   const loop = new GameLoop({
     step: dt => g.step(dt),
-    render: (_alpha, frameSeconds) => {
+    render: (alpha, frameSeconds) => {
+      frameAvg += (Math.min(0.1, frameSeconds) * 1000 - frameAvg) * 0.05
+      // Real frame time drives the VFX budget (bulk emitters shed particles when frames run long).
+      g.fx.frameTime(frameSeconds * 1000)
       input.update()
-      // Pause toggles only between the HUD and the menu; Settings owns its own Back.
-      if (input.consume('pause') && active && (ui.screen === 'hud' || ui.screen === 'menu')) ui.show(ui.screen === 'hud' ? 'menu' : 'hud')
-      ui.frame(frameSeconds)
-      connection.poll(frameSeconds)
-      // The menu does not pause the match, but it releases the stick.
-      const stick = ui.screen === 'hud' ? stickToWorld(g.side, input.move.x, input.move.y) : { x: 0, z: 0 }
-      g.setInput(stick.x, stick.z)
-      publish(performance.now())
-      g.render(frameSeconds)
-      if (active) ui.updateHud({ room, role: g.role, status, state: g.state, phaseSeconds: g.phaseSeconds() })
-      input.endFrame()
+      if (input.consume('pause') && performance.now() - lockLostAt > 300) {
+        if (g.mode === 'playing' || g.mode === 'countdown') pause()
+        else if (g.mode === 'paused' && ui.screen === 'pause') resume()
+      }
+      // Keyboard perk selection (1–3) while the perk cards are up.
+      if (g.choosingPerk) {
+        if (input.consume('slot1')) pickPerk(0)
+        else if (input.consume('slot2')) pickPerk(1)
+        else if (input.consume('slot3')) pickPerk(2)
+      }
+      // T / Enter opens chat (never while a perk pick or menu owns the keyboard).
+      if (!chatHeld && !g.choosingPerk && (g.mode === 'playing' || g.mode === 'countdown') && input.consume('chat')) {
+        ui.openChat()
+      }
+      remotes?.sync(g, frameSeconds)
+      if (g.mapOpen) ui.drawFullMap(g.mapSnapshot())
+      g.render(alpha, frameSeconds)
+      ui.tick(frameSeconds)
+      if (g.mode === 'playing' || g.mode === 'countdown' || g.mode === 'ended' || g.mode === 'paused') {
+        const pxPerRad = window.innerHeight / 2 / Math.tan((g.camera.fov * Math.PI) / 360)
+        ui.updateHud(g.hud(), g.standings(), input.held('scoreboard'), pxPerRad, frameSeconds)
+      }
     },
   })
+  cancelAnimationFrame(bootRaf)
+  ui.setBootProgress(1, 'READY')
   loop.start()
-
-  new TouchControls(document.getElementById('ui')!, input, () => active && ui.screen === 'hud')
-
-  window.setTimeout(() => ui.show('title'), 250)
+  document.addEventListener('pointerlockchange', () => {
+    // Browsers release pointer lock on Escape without delivering the key: treat that as pause.
+    if (!document.pointerLockElement && (g.mode === 'playing' || g.mode === 'countdown') && input.method === 'keyboard' && !g.choosingPerk) {
+      lockLostAt = performance.now()
+      pause()
+    }
+  })
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) pause()
+  })
+  window.addEventListener('game:pause', pause)
+  canvas.addEventListener('click', () => {
+    if ((g.mode === 'playing' || g.mode === 'countdown') && !g.choosingPerk) input.lockPointer()
+  })
+  // First gesture unlocks audio and (re)starts music blocked by the autoplay policy.
+  const gesture = () => {
+    audio.unlock()
+    audio.retryMusic()
+  }
+  window.addEventListener('pointerdown', gesture)
+  window.addEventListener('keydown', gesture)
+  window.setTimeout(() => {
+    if (isAdminPath) {
+      ui.show('title')
+      ui.push('admin')
+    } else {
+      ui.show('title')
+    }
+    document.getElementById('boot-ph')?.remove()
+    audio.playMusic('title', 1.5)
+    // Background streaming starts once the title is up.
+    window.setTimeout(() => loader.startBackground(), 600)
+  }, 250)
   // Debug/test hook (read-only use): smoke tests inspect match state through it.
-  ;(window as unknown as { __game: unknown }).__game = { game: g, ui, input, save, connection }
+  ;(window as unknown as { __game: unknown }).__game = { game: g, ui, input, save, loader, audio }
 }
 
 function safeGet(key: string): string | null {

@@ -1,285 +1,2815 @@
 import * as THREE from 'three'
 import type { Audio } from '../engine/audio'
+import type { Input } from '../engine/input'
+import { RAPIER, Physics } from '../engine/physics'
 import type { Renderer } from '../engine/renderer'
-import type { Quality } from '../engine/save'
-import { SEATS, type EventKind, type Hit, type Point, type Pose, type Role, type RoomState, type Rules, type Seat, type Welcome } from '../net/protocol'
-import { Arena } from './arena'
-import { BallView, RemoteTrack, SEAT_COLORS } from './balls'
-import { ArenaCamera, cameraSide } from './camera'
-import { CONFIG } from './config'
+import { Arena, type ColliderTag } from './arena'
+import { Bot, type BrainContext, type ItemInfo, type Target } from './bots'
+import type { CombatWorld, DamageInfo, DamageResult, DamageSource, Hit, ProjectileKind } from './combat'
+import { BOT_ROSTER, CONFIG, WEAPONS, type BotKind, type WeaponId } from './config'
 import { Effects } from './fx'
-import { OwnBall, type Motion } from './localBall'
+import { Hound } from './hound'
+import type { Library } from './library'
+import {
+  awardStyle, decayStyle, hurtStyle, MAX_ALIVE, newStyle, offerPerks, perkEffects, RANK_MULT, RANKS, spawnOrder, WAVES, waveSize,
+  type EnemyKind, type Perk, type PerkLevels, type StyleEvent, type StyleState,
+} from './onslaught'
+import { Player } from './player'
+import { Pickups, Props } from './props'
+import { wornPaint, type RobotLook } from './robot'
+import { PlayerBody } from './playerbody'
+import { computeScore, createMatch, leader, placement, recordShot, registerKill, splashDamage, standings, tick, type MatchState, type Medal } from './rules'
+import type { Staged, StageId } from './stages'
+import { tuning } from './tuning'
+import { buildWorldMap, DEFAULT_MAP, type MapParams, type WorldMap } from './worldmap'
+import { Vehicle, VEHICLE_STATS, type VehicleKind } from './vehicles'
+import { Arsenal, type HitKind } from './weapons'
 
-export type Mode = 'attract' | 'online'
+export type Mode = 'attract' | 'countdown' | 'playing' | 'paused' | 'ended'
+export type GameMode = 'onslaught' | 'deathmatch'
 
-export type GameHooks = {
-  /** A new server event (round start, ring-out, point, match end) for the HUD. */
-  event(kind: EventKind, state: RoomState): void
+/** Warzone battle modes selectable from the title screen. */
+export type WarMode = 'single' | 'ai' | 'multi'
+/** Skyfall drop phases: infiltration flight, explosion, free-fall, chute, landed. */
+export type DropPhase = 'none' | 'infiltrate' | 'freefall' | 'chute' | 'landed'
+/** Character loadout chosen in the lobby / admin character creator. */
+export type Loadout = { weapon: 'rifle' | 'shotgun' | 'rocket'; armor: number; speed: number; color: string }
+export type CameraMode = 'first' | 'third'
+export type BotDifficulty = 'easy' | 'normal' | 'hard' | 'nightmare'
+export type ScopeLevel = 0 | 1 | 2 | 3
+
+export type KillFeedEntry = { killer: string; victim: string; weapon: string; headshot: boolean; killerIsPlayer: boolean; victimIsPlayer: boolean; killerColor: string; victimColor: string }
+export type StylePop = { label: string; points: number; rank: number; rankedUp: boolean }
+export type WaveBanner = { title: string; subtitle: string; kind: 'intro' | 'clear' | 'boss' | 'phase' | 'victory' }
+export type RunSummary = { mode: GameMode; won: boolean; wave: number; waves: number; score: number; kills: number; headshots: number; accuracy: number; bestRank: string; time: number; unranked: boolean }
+
+export type GameEvents = {
+  hitmarker(kind: HitKind, damage: number): void
+  damage(angle: number, amount: number): void
+  killfeed(e: KillFeedEntry): void
+  medals(list: Medal[]): void
+  message(text: string, tone?: 'info' | 'good' | 'warn'): void
+  pickup(label: string, color: string): void
+  died(killer: string, weapon: string): void
+  respawned(): void
+  countdown(n: number): void
+  ended(match: MatchState, summary?: RunSummary): void
+  style(p: StylePop): void
+  wave(b: WaveBanner): void
+  perks(offer: Perk[] | null): void
+  overdrive(on: boolean): void
+  shard(kind: ShardKind): void
+  loading(text: string | null): void
+  perkChosen?(i: number): void
 }
 
-/** The own ball as `main.ts` publishes it. `urgent` asks for a pose now (after a bump or the edge). */
-export type OwnPose = { round: number; x: number; z: number; vx: number; vz: number; urgent: boolean }
-/** The half of a contact that the owner of seat `to` must apply, as `main.ts` sends it. */
-export type OutgoingHit = { to: Seat; round: number; jx: number; jz: number }
+export type HudState = {
+  health: number
+  maxHealth: number
+  armor: number
+  maxArmor: number
+  /** Armor is actively recharging. */
+  armorRegen: boolean
+  /** 0..1 progress through the no-damage delay before recharge. */
+  armorWait: number
+  weapon: WeaponId
+  weaponName: string
+  mag: number
+  magSize: number
+  reserve: number
+  owned: Record<WeaponId, boolean>
+  spread: number
+  ads: number
+  reloading: number
+  timeLeft: number
+  kills: number
+  fragLimit: number
+  leaderName: string
+  leaderKills: number
+  place: number
+  alive: boolean
+  respawnIn: number
+  streak: number
+  sprinting: boolean
+  lowAmmo: boolean
+  protect: number
+  // Onslaught
+  gameMode: GameMode
+  wave: number
+  waves: number
+  enemiesLeft: number
+  rank: number
+  rankName: string
+  rankFill: number
+  mult: number
+  score: number
+  overdrive: number
+  overdriveActive: number
+  grenades: number
+  grenadesUnlocked: boolean
+  boss: { name: string; health: number; phase: number } | null
+  sliding: boolean
+  runTime: number
+  cameraMode: CameraMode
+  scope: ScopeLevel
+  mapOpen: boolean
+  zone: { active: boolean; radius: number; maxRadius: number; outside: boolean; dps: number; nextIn: number }
+  weather: string
+  battery: number
+  difficulty: BotDifficulty
+}
 
-/** Closing speed, in metres per second, from which a contact plays sound, particles and shake. */
-const BUMP_EFFECT_SPEED = 1.5
-const BUMP_EFFECT_COOLDOWN = 0.12
+type Rocket = { pos: THREE.Vector3; vel: THREE.Vector3; owner: number; exclude: number; life: number; mesh: THREE.Group; loop?: { set(p: THREE.Vector3): void; stop(): void }; trail: number }
+type Projectile = { pos: THREE.Vector3; vel: THREE.Vector3; owner: number; kind: ProjectileKind; life: number }
+type Grenade = { pos: THREE.Vector3; vel: THREE.Vector3; fuse: number; mesh: THREE.Group; spin: THREE.Vector3; bounceCd: number }
+export type ShardKind = 'health' | 'armor' | 'ammo'
+type Shard = { kind: ShardKind; pos: THREE.Vector3; vel: THREE.Vector3; life: number; phase: number; grounded: boolean }
+type PendingSpawn = { kind: EnemyKind; pos: THREE.Vector3; yaw: number; t: number }
+type WavePhase = 'none' | 'loading' | 'intro' | 'fight' | 'clear' | 'perk' | 'next'
 
-/**
- * One online match on this client. It simulates the own ball (`OwnBall`), draws every other ball
- * in present time (`RemoteTrack`), and renders camera, particles and sound locally. The server
- * sends phases, ring-outs and scores in `room` messages. `main.ts` owns the connection.
- */
-export class Game {
+const SOURCE_LABEL: Record<DamageSource, string> = {
+  rifle: 'M4', shotgun: 'M870', rocket: 'RPG-X', pulse: 'PULSE', scatter: 'SCATTER', barrel: 'BARREL', fall: 'FALL',
+  grenade: 'FRAG', plasma: 'PLASMA', cannon: 'CANNON', minigun: 'MINIGUN', slam: 'SLAM', kamikaze: 'KAMIKAZE',
+}
+const SHARD_COLOR: Record<ShardKind, [number, number, number]> = { health: [0.4, 3.2, 0.9], armor: [0.5, 1.8, 4], ammo: [4, 2.6, 0.5] }
+const PROJ = {
+  plasma: { speed: 30, damage: 13, radius: 1.4, color: [1.2, 3.4, 6, 1] as [number, number, number, number], size: 0.14 },
+  cannon: { speed: 34, damage: 30, radius: 4, color: [6, 2.6, 0.8, 1] as [number, number, number, number], size: 0.3 },
+}
+const ENEMY_NAME: Record<string, string> = { scrapper: 'WOLF', breacher: 'BOAR', juggernaut: 'EXO', titan: 'THE WARDEN', hornet: 'HOUND' }
+const POOL = { scrapper: 10, juggernaut: 2, titan: 1, hornet: 8 }
+/** Every third wave rifleman slot is a shotgun Breacher. */
+const BREACHER_EVERY = 3
+const WAVE_ID0 = 30
+const KIND_LOOK: Record<BotKind, RobotLook> = { striker: 'operator', warden: 'breacher', scrapper: 'operator', breacher: 'breacher', juggernaut: 'exo', titan: 'warden' }
+/** Sentinel robots join the Scrapper rotation once stage 2 is in. */
+const SENTINEL_SCRAPPERS = 4
+
+const tmp = new THREE.Vector3()
+const tmp2 = new THREE.Vector3()
+const tmp3 = new THREE.Vector3()
+const UP = new THREE.Vector3(0, 1, 0)
+
+let rocketTemplate: THREE.Group | undefined
+function rocketMesh(): THREE.Group {
+  rocketTemplate ??= buildRocketMesh()
+  return rocketTemplate.clone()
+}
+function buildRocketMesh(): THREE.Group {
+  const g = new THREE.Group()
+  const olive = wornPaint('#4d5438', { chip: 0.4, grime: 0.4, scale: 30 }, { metalness: 0.35, roughness: 0.55 })
+  const body = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.42, 12), olive)
+  body.rotation.x = Math.PI / 2
+  g.add(body)
+  const nose = new THREE.Mesh(new THREE.ConeGeometry(0.05, 0.16, 12), olive)
+  nose.rotation.x = -Math.PI / 2
+  nose.position.z = -0.29
+  g.add(nose)
+  for (let i = 0; i < 4; i += 1) {
+    const fin = new THREE.Mesh(new THREE.BoxGeometry(0.005, 0.07, 0.09), olive)
+    fin.position.set(0, 0, 0.17)
+    fin.rotation.z = (i * Math.PI) / 2
+    fin.translateY(0.07)
+    g.add(fin)
+  }
+  const glow = new THREE.Mesh(new THREE.SphereGeometry(0.06, 10, 8), new THREE.MeshBasicMaterial({ color: new THREE.Color(5, 2.4, 0.8), toneMapped: false }))
+  glow.position.z = 0.24
+  g.add(glow)
+  return g
+}
+
+let grenadeTemplate: THREE.Group | undefined
+let grenadeScan: THREE.Object3D | undefined
+function grenadeMesh(): THREE.Group {
+  grenadeTemplate ??= grenadeScan ? buildTripoGrenade(grenadeScan) : buildGrenadeMesh()
+  return grenadeTemplate.clone()
+}
+/** Tripo M67 scan scaled to 11 cm, centred, plus the armed-fuse LED the game blinks. */
+function buildTripoGrenade(scan: THREE.Object3D): THREE.Group {
+  const g = new THREE.Group()
+  const m = scan.clone(true)
+  const box = new THREE.Box3().setFromObject(m)
+  const s = 0.11 / box.getSize(new THREE.Vector3()).y
+  m.scale.setScalar(s)
+  m.position.copy(box.getCenter(new THREE.Vector3()).multiplyScalar(-s))
+  g.add(m)
+  const led = new THREE.Mesh(new THREE.SphereGeometry(0.007, 6, 6), new THREE.MeshBasicMaterial({ color: new THREE.Color(6, 0.4, 0.2), toneMapped: false }))
+  led.position.set(0, 0.045, 0.02)
+  led.name = 'led'
+  g.add(led)
+  g.traverse(o => (o.castShadow = true))
+  return g
+}
+function buildGrenadeMesh(): THREE.Group {
+  const g = new THREE.Group()
+  const olive = wornPaint('#3f4a2e', { chip: 0.5, grime: 0.5, scale: 40 }, { metalness: 0.3, roughness: 0.6 })
+  const steel = new THREE.MeshStandardMaterial({ color: '#8a8c8f', metalness: 0.8, roughness: 0.35 })
+  const body = new THREE.Mesh(new THREE.SphereGeometry(0.042, 14, 12), olive)
+  body.scale.y = 1.25
+  g.add(body)
+  const top = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.02, 0.03, 10), steel)
+  top.position.y = 0.058
+  g.add(top)
+  const spoon = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.07, 0.006), steel)
+  spoon.position.set(0.028, 0.03, 0)
+  spoon.rotation.z = -0.25
+  g.add(spoon)
+  const led = new THREE.Mesh(new THREE.SphereGeometry(0.008, 6, 6), new THREE.MeshBasicMaterial({ color: new THREE.Color(6, 0.4, 0.2), toneMapped: false }))
+  led.position.set(0, 0.04, 0.036)
+  led.name = 'led'
+  g.add(led)
+  g.traverse(o => (o.castShadow = true))
+  return g
+}
+
+function launcherPickup(): THREE.Group {
+  const g = new THREE.Group()
+  const olive = wornPaint('#4d5438', { chip: 0.5, grime: 0.5, scale: 12 }, { metalness: 0.3, roughness: 0.58 })
+  const metal = new THREE.MeshStandardMaterial({ color: '#2d2f33', metalness: 0.6, roughness: 0.45 })
+  const tube = new THREE.Mesh(new THREE.CylinderGeometry(0.1, 0.1, 1.3, 20), olive)
+  tube.rotation.z = Math.PI / 2
+  g.add(tube)
+  for (const x of [-0.6, 0.62]) {
+    const ring = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.12, 0.1, 20), metal)
+    ring.rotation.z = Math.PI / 2
+    ring.position.x = x
+    g.add(ring)
+  }
+  const grip = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.22, 0.06), metal)
+  grip.position.set(0.1, -0.18, 0)
+  g.add(grip)
+  const sight = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.08, 0.07), metal)
+  sight.position.set(-0.05, 0.14, 0.06)
+  g.add(sight)
+  return g
+}
+
+export type StageGate = { isReady(s: StageId): boolean; ensure(s: StageId): Promise<void>; onStageReady?: (s: StageId) => void }
+
+/** Deathmatch roster slots (WRAITH, NOVA) played by Sentinel robots, and their bot ids (clear of the DM 1..7 and wave ranges). */
+const DM_SENTINEL_SLOTS = [2, 4]
+const DM_SENTINEL_ID0 = 900
+
+export class Game implements CombatWorld {
+  readonly scene = new THREE.Scene()
+  readonly camera: THREE.PerspectiveCamera
+  readonly physics: Physics
+  readonly arena: Arena
+  readonly fx: Effects
+  readonly player: Player
+  readonly arsenal: Arsenal
+  /** Every robot (deathmatch roster + Onslaught pool). */
+  readonly bots: Bot[] = []
+  private readonly dmBots: Bot[] = []
+  /** Warzone: the open-world map (built lazily; the container arena stays the Onslaught stage). */
+  world: WorldMap | null = null
+  private worldParams: MapParams = { ...DEFAULT_MAP }
+  /** Warzone vehicles (drivable, E to enter). */
+  readonly vehicles: Vehicle[] = []
+  /** Skyfall drop state machine. */
+  dropPhase: DropPhase = 'none'
+  private dropT = 0
+  private dropTarget = new THREE.Vector3()
+  private dropDeath = false
+  /** Warzone battle mode chosen at the title screen. */
+  warMode: WarMode = 'single'
+  /** Selected character loadout (lobby + admin creator). */
+  loadout: Loadout = { weapon: 'rifle', armor: 150, speed: 1, color: '#ffd35c' }
+  cameraMode: CameraMode = 'first'
+  scopeLevel: ScopeLevel = 0
+  mapOpen = false
+  difficulty: BotDifficulty = 'normal'
+  /** Battery item (night): flashlight/lamp drain, recharged by battery pickups. 0..1 */
+  battery = 1
+  /** Zone (자기장) state for warzone battles. */
+  zoneRadius = 0
+  zoneMaxRadius = 0
+  zoneCenter = new THREE.Vector3()
+  private zoneT = 0
+  private zonePhase: 'wait' | 'shrink' | 'hold' = 'wait'
+  private zoneTargetRadius = 0
+  private zoneDps = 0
+  private zoneWarned = false
+  private readonly zoneWall = new THREE.Mesh(
+    new THREE.CylinderGeometry(1, 1, 220, 48, 1, true),
+    new THREE.MeshBasicMaterial({ color: new THREE.Color(0.35, 1.4, 2.2), transparent: true, opacity: 0.22, side: THREE.DoubleSide, depthWrite: false, fog: false }),
+  )
+  private readonly zoneRing = new THREE.Mesh(
+    new THREE.TorusGeometry(1, 0.004, 6, 64),
+    new THREE.MeshBasicMaterial({ color: new THREE.Color(0.4, 1.6, 2.4), transparent: true, opacity: 0.9, fog: false }),
+  )
+  private weatherKind = '맑음'
+  private nightK = 0
+  private readonly lamp = new THREE.SpotLight('#ffe9b8', 0, 60, 0.62, 0.55, 1.2)
+  private batteryMeshes: THREE.Mesh[] = []
+  private readonly camTmp = new THREE.Vector3()
+  private readonly camTmp2 = new THREE.Vector3()
+  /** Vehicle the local player is currently driving, if any. */
+  driving: Vehicle | null = null
+  /** Extra AI soldiers spawned by the site AI system (admin / AI battle). */
+  aiSoldiers: number = 0
+  /** Remote multiplayer soldiers (seat id → pose/name/sponsor), rendered by the net layer. */
+  readonly remotePlayers = new Map<string, { name: string; sponsor: string | null; color: string; pos: THREE.Vector3; yaw: number; pitch: number; falling: boolean; chute: boolean; driving: boolean; vehicle: string | null; vehicleSpeed: number; alive: boolean; at: number }>()
+  /** Local player's sponsor badge, e.g. "(후원 10만원)" — shown next to the nickname. */
+  sponsorBadge: string | null = null
+  /** Display name shown on the HUD/scoreboard (multiplayer + admin). */
+  playerName = 'YOU'
+  /** Optional callback fired when the local player dies in a warzone battle (net layer reports it). */
+  onLocalDeath: ((weapon: string) => void) | null = null
+  /** Optional callback fired when the local player lands after the drop (net layer syncs the start). */
+  onLanded: (() => void) | null = null
+  /** True when the warzone map is the active stage. */
+  get warzone(): boolean {
+    return this.world !== null
+  }
+  private readonly waveBots: Record<'scrapper' | 'juggernaut' | 'titan', Bot[]> = { scrapper: [], juggernaut: [], titan: [] }
+  private readonly botById = new Map<number, Bot>()
+  readonly hornets: Hound[] = []
+  readonly props: Props
+  readonly pickups: Pickups
+  private readonly tags: Map<number, ColliderTag>
+  private rockets: Rocket[] = []
+  private projectiles: Projectile[] = []
+  private grenadesLive: Grenade[] = []
+  private shards: Shard[] = []
+  private readonly shardMesh: THREE.InstancedMesh
+  private readonly rocketLight = new THREE.PointLight('#ff8a3a', 0, 12, 1.6)
+  private readonly projLight = new THREE.PointLight('#5cc8ff', 0, 9, 1.6)
   mode: Mode = 'attract'
-  role: Role = 'spectator'
-  state: RoomState | null = null
-  reducedMotion = false
-  private rules: Rules | null = null
-  private spawn: Record<Seat, Point> = { p1: { x: 0, z: 4 }, p2: { x: 0, z: -4 }, p3: { x: 4, z: 0 }, p4: { x: -4, z: 0 } }
-  private readonly arena: Arena
-  private readonly cam = new ArenaCamera()
-  private readonly fx = new Effects()
-  private readonly own = new OwnBall()
-  private readonly balls = {} as Record<Seat, BallView>
-  private readonly remote = {} as Record<Seat, RemoteTrack>
-  private lastEventSeq = -1
-  private round = -1
-  private phaseEndsAt = 0
+  gameMode: GameMode = 'onslaught'
+  match: MatchState = createMatch(BOT_ROSTER.slice(0, CONFIG.bots.count).map(b => b.name))
+  time = 0
+  private countdownT = 0
   private lastCount = 0
-  private time = 0
-  private urgent = false
-  private hits: OutgoingHit[] = []
-  private ownFell = false
-  private bumpCooldown = 0
+  private trauma = 0
+  private slowmo = 1
+  private slowmoT = 0
+  private hitstop = 0
+  private endT = 0
+  private respawnT = 0
+  private hurtT = 0
+  private footDist = 0
+  private botFoot = new Map<number, number>()
+  private heartbeatT = 0
+  private lowAmmoWarned = false
+  private killerId = -1
+  private deathYaw = 0
+  private deathPitch = 0
+  private attractT = 0
+  private strafeTilt = 0
+  private slideTilt = 0
+  private lastLook = { x: 0, y: 0 }
+  private readonly hotspots: THREE.Vector3[]
+  reducedMotion = false
+  fovSetting = 100
+  private readonly eyePos = new THREE.Vector3()
+  // Onslaught state.
+  private wave = 0
+  private wavePhase: WavePhase = 'none'
+  private phaseT = 0
+  private spawnQueue: EnemyKind[] = []
+  private spawnT = 0
+  private pending: PendingSpawn[] = []
+  style: StyleState = newStyle()
+  private perks: PerkLevels = {}
+  private perkOffer: Perk[] | null = null
+  private grenades = 2
+  private grenadeCd = 0
+  private overdriveT = 0
+  private runTime = 0
+  private kills = 0
+  private headshots = 0
+  private shots = 0
+  private hits = 0
+  private lastKillT = -9
+  private lastKillWeapons: string[] = []
+  private weakPopT = 0
+  private boss: Bot | null = null
+  private stageGate: StageGate
+  private rocketUpgraded = false
 
-  constructor(private readonly renderer: Renderer, private readonly audio: Audio, private readonly hooks: GameHooks) {
-    this.arena = new Arena(renderer.shadowMapSize)
-    for (const seat of SEATS) {
-      this.balls[seat] = new BallView(SEAT_COLORS[seat])
-      this.remote[seat] = new RemoteTrack()
-      this.arena.scene.add(this.balls[seat].root)
+  constructor(
+    readonly renderer: Renderer,
+    readonly input: Input,
+    readonly audio: Audio,
+    lib: Library,
+    private readonly staged: Staged,
+    gate: StageGate,
+    private readonly events: GameEvents,
+  ) {
+    this.stageGate = gate
+    this.libRef = lib
+    this.camera = new THREE.PerspectiveCamera(70, window.innerWidth / window.innerHeight, 0.03, 600)
+    this.scene.add(this.camera)
+    // Soft warm key from the player's view: keeps nearby enemies readable against the backlit sky
+    // (a common FPS readability trick). Short range, so it never flattens the arena lighting.
+    const fill = new THREE.PointLight('#ffd6b0', 5, 16, 2)
+    fill.position.set(0.3, 0.4, 0.2)
+    this.camera.add(fill)
+    this.physics = new Physics(-22)
+    const pmrem = new THREE.PMREMGenerator(renderer.gl)
+    this.scene.environment = pmrem.fromEquirectangular(lib.envHdr).texture
+    pmrem.dispose()
+    this.arena = new Arena(this.scene, this.physics, lib)
+    this.arena.attachCamera(this.camera, renderer.particleDensity)
+    if (staged.sts) this.arena.attachSts(staged.sts)
+    this.tags = this.arena.tags
+    this.arena.sun.shadow.mapSize.set(renderer.shadowMapSize, renderer.shadowMapSize)
+    grenadeScan = lib.models.frag_grenade.scene
+    this.fx = new Effects((x, z, y) => this.arena.groundAt(x, z, y), this.scene.fog as THREE.FogExp2, staged.fx)
+    this.renderer.setHalfResSmoke(this.fx.smokeMesh)
+    // Every streamed stage can add materials (drones, heavies, the upgraded launcher, V3 characters):
+    // compile them as soon as they land so the first spawn or shot never builds a shader mid-fight.
+    const prevReady = gate.onStageReady
+    gate.onStageReady = s => {
+      prevReady?.(s)
+      if (this.staged.sts) this.arena.attachSts(this.staged.sts)
+      // Later enemy types arrive with their stage; build their pools as soon as the assets land.
+      if (this.waveBots.scrapper.length) this.ensureStagePools()
+      // Deathmatch started before the Sentinel rig landed: swap the robots in while the countdown runs.
+      if (this.gameMode === 'deathmatch' && this.mode === 'countdown' && !this.dmRobots && this.staged.chars.sentinel) {
+        this.ensureDmSentinels()
+        for (const i of DM_SENTINEL_SLOTS) {
+          const b = this.dmBots[i]
+          if (!b || i >= CONFIG.bots.count) continue
+          const bs = this.chooseSpawn(b.id)
+          b.spawn(bs.pos, bs.yaw)
+        }
+      }
+      window.clearTimeout(this.prewarmTimer)
+      this.prewarmTimer = window.setTimeout(() => this.prewarm(), 50)
     }
-    this.arena.scene.add(this.fx.mesh)
-  }
-
-  get camera(): THREE.PerspectiveCamera {
-    return this.cam.camera
-  }
-
-  /** World direction from the arena centre to this player's camera; screen-up points away from it. */
-  get side(): Point {
-    return this.cam.side
-  }
-
-  /** Seconds left in the current timed phase (countdown, point, ended). */
-  phaseSeconds(nowMs = performance.now()): number {
-    return Math.max(0, (this.phaseEndsAt - nowMs) / 1000)
-  }
-
-  welcome(message: Welcome): void {
-    this.mode = 'online'
-    this.role = message.role
-    this.state = null
-    this.lastEventSeq = -1
-    this.round = -1
-    this.rules = message.rules
-    this.spawn = message.spawn
-    this.cam.setSide(cameraSide(message.role, message.spawn))
-    this.arena.setRadius(message.rules.arena_radius)
-    this.own.configure(message.rules)
-    for (const seat of SEATS) {
-      this.balls[seat].setRadius(message.rules.ball_radius)
-      this.balls[seat].setOwn(seat === message.role)
+    this.fx.density = renderer.particleDensity
+    this.fx.onShellBounce = pos => {
+      if (pos.distanceToSquared(this.eyePos) < 36) this.audio.play('shell_casing', { volume: 0.35, pos, jitter: 0.2 })
     }
-    this.placeAll()
-  }
-
-  /** A validated `room` message. */
-  room(state: RoomState, nowMs: number): void {
-    this.phaseEndsAt = nowMs + state.phase_ends_in_ms
-    const previous = this.state
-    this.state = state
-    // Each round starts from the spawns, and so does the wait after a void round.
-    if (state.round !== this.round || (state.phase === 'waiting' && previous?.phase !== 'waiting')) this.placeAll()
-    this.round = state.round
-    if (this.lastEventSeq < 0 || !previous) {
-      this.lastEventSeq = state.event.seq
-      return
+    this.zoneWall.visible = false
+    this.zoneRing.visible = false
+    this.scene.add(this.zoneWall, this.zoneRing)
+    this.lamp.visible = false
+    this.camera.add(this.lamp)
+    this.lamp.position.set(0.25, -0.15, -0.4)
+    this.scene.add(this.fx.group)
+    this.scene.add(this.rocketLight, this.projLight)
+    this.player = new Player(this.physics)
+    this.tags.set(this.player.collider.handle, { kind: 'player' })
+    this.arsenal = new Arsenal(
+      this,
+      this.player,
+      this.camera,
+      {
+        hit: (kind, damage) => this.events.hitmarker(kind, damage),
+        fired: (_id, shake) => {
+          this.trauma = Math.min(1, this.trauma + shake)
+        },
+        message: key => this.events.message(key === 'msg.noAmmo' ? 'OUT OF AMMO' : key, 'warn'),
+      },
+      () => this.staged.vm,
+    )
+    this.arsenal.isHead = (id, point) => this.botById.get(id)?.isHead(point) ?? false
+    this.arsenal.weakMult = (id, point) => {
+      const b = this.botById.get(id)
+      const m = b ? b.weakMultiplier(point) : 1
+      if (m > 1 && this.weakPopT <= 0 && this.gameMode === 'onslaught') {
+        this.weakPopT = 0.6
+        this.awardStyle('weakpoint')
+      }
+      return m
     }
-    if (state.event.seq > this.lastEventSeq) {
-      this.lastEventSeq = state.event.seq
-      this.onEvent(state)
+    BOT_ROSTER.forEach((r, i) => {
+      const bot = this.makeBot(i + 1, r.name, r.kind, r.color, r.visor)
+      this.dmBots.push(bot)
+    })
+    this.props = new Props(this.scene, this.physics, this.tags, this.arena.nav, lib, this.arena.props)
+    this.pickups = new Pickups(this.scene, lib, this.arena.pickups, launcherPickup())
+    this.hotspots = [...this.arena.spawns, ...this.arena.pickups.map(p => p.pos), new THREE.Vector3(0, 0, 0), new THREE.Vector3(-14, 0, 0), new THREE.Vector3(14, 0, 0)]
+    // Rift shards: instanced crystals with HDR instance colours (bloom picks them up).
+    const shardGeo = new THREE.OctahedronGeometry(0.11, 0)
+    shardGeo.scale(0.7, 1.25, 0.7)
+    this.shardMesh = new THREE.InstancedMesh(shardGeo, new THREE.MeshBasicMaterial({ color: '#ffffff', toneMapped: false }), 80)
+    this.shardMesh.count = 0
+    this.shardMesh.frustumCulled = false
+    this.shardMesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(80 * 3), 3)
+    this.scene.add(this.shardMesh)
+    this.physics.world.step()
+    this.enterAttract()
+  }
+
+  private makeBot(id: number, name: string, kind: BotKind, color: string, visor: string, lookOverride?: RobotLook): Bot {
+    const look = lookOverride ?? KIND_LOOK[kind]
+    const bot = new Bot(id, name, kind, color, visor, this.physics, this.world?.nav ?? this.arena.nav, this, this.staged.chars[look]!, this.staged.vm, lookOverride)
+    this.tags.set(bot.collider.handle, { kind: 'bot', id })
+    this.scene.add(bot.parts.root)
+    this.bots.push(bot)
+    this.botById.set(id, bot)
+    return bot
+  }
+
+  /** Build the Onslaught rifle pool once (after stage 1); later enemy pools follow their stages. */
+  private ensurePool(): void {
+    if (this.waveBots.scrapper.length) return
+    let id = WAVE_ID0
+    for (let i = 0; i < POOL.scrapper; i += 1) {
+      const breacher = i % BREACHER_EVERY === BREACHER_EVERY - 1
+      const b = breacher ? this.makeBot(id++, 'BOAR', 'breacher', '#3a3a3a', '#ff5a2a') : this.makeBot(id++, 'WOLF', 'scrapper', '#3a3a3a', '#ff4a2a')
+      b.wave = true
+      this.waveBots.scrapper.push(b)
+    }
+    this.nextWaveId = id
+    this.ensureStagePools()
+    this.prewarm()
+  }
+  private nextWaveId = WAVE_ID0
+  private body?: PlayerBody
+  private readonly bodyFeet = new THREE.Vector3()
+  private sentinelsAdded = false
+  private dmRobots = false
+  /** Deathmatch: once the Sentinel rig is streamed in (stage 2), two of the five rivals become humanoid robots. */
+  private ensureDmSentinels(): void {
+    if (this.dmRobots || !this.staged.chars.sentinel) return
+    this.dmRobots = true
+    for (const i of DM_SENTINEL_SLOTS) {
+      const old = this.dmBots[i]
+      if (!old) continue
+      const r = BOT_ROSTER[i]
+      old.hide()
+      const b = this.makeBot(DM_SENTINEL_ID0 + i, r.name, r.kind, '#3a3d42', r.visor, 'sentinel')
+      b.hide()
+      this.dmBots[i] = b
+    }
+  }
+  /** Hounds + Sentinel robots (stage 2), Exo heavies (stage 3) and the Warden (stage 4), each built once its assets are in. */
+  private ensureStagePools(): void {
+    if (!this.hornets.length && this.staged.hound) {
+      for (let i = 0; i < POOL.hornet; i += 1) {
+        const h = new Hound(i, this.physics, this, this.staged.hound)
+        this.tags.set(h.collider.handle, { kind: 'drone', id: i })
+        this.scene.add(h.root)
+        this.hornets.push(h)
+      }
+    }
+    if (!this.sentinelsAdded && this.staged.chars.sentinel && this.waveBots.scrapper.length) {
+      this.sentinelsAdded = true
+      for (let i = 0; i < SENTINEL_SCRAPPERS; i += 1) {
+        const b = this.makeBot(this.nextWaveId++, 'SENTINEL', 'scrapper', '#3a3d42', '#ff9a2e', 'sentinel')
+        b.wave = true
+        // Interleave so free-slot picks alternate masked operators and robots.
+        this.waveBots.scrapper.splice(Math.min(this.waveBots.scrapper.length, 1 + i * 3), 0, b)
+      }
+    }
+    if (!this.waveBots.juggernaut.length && this.staged.chars.exo) {
+      for (let i = 0; i < POOL.juggernaut; i += 1) {
+        const b = this.makeBot(this.nextWaveId++, 'EXO', 'juggernaut', '#3a3d42', '#ff9a2e')
+        b.wave = true
+        this.waveBots.juggernaut.push(b)
+      }
+    }
+    if (!this.waveBots.titan.length && this.staged.chars.warden) {
+      const t = this.makeBot(this.nextWaveId++, 'THE WARDEN', 'titan', '#3a3d42', '#ff3a1a')
+      t.wave = true
+      this.waveBots.titan.push(t)
     }
   }
 
-  /** A validated pose of a ball this client does not own. `latency` is this client's one-way latency in seconds. */
-  pose(pose: Pose, latency: number, nowMs: number): void {
-    if (!this.state || pose.round !== this.state.round || pose.seat === this.role) return
-    this.remote[pose.seat].push(pose, latency, nowMs / 1000)
-    this.own.setPeerDelay(pose.seat, latency + pose.lat / 1000)
+  private prewarmTimer = 0
+  /**
+   * Compile every material in the scene, hidden ones included (three's compile walks invisible
+   * objects: pooled bots and drones, inactive viewmodels, pickups, gibs), plus lazily created
+   * projectiles. compileAsync links in parallel where KHR_parallel_shader_compile exists instead of
+   * blocking the frame. Cheap to repeat: already-built programs are cache hits.
+   */
+  private prewarm(): void {
+    const temps = [rocketMesh(), grenadeMesh()]
+    for (const t of temps) {
+      t.visible = false
+      this.scene.add(t)
+    }
+    try {
+      this.renderer.gl.compileAsync(this.scene, this.camera).catch(() => {})
+    } catch {
+      /* compile is an optimisation only */
+    }
+    for (const t of temps) this.scene.remove(t)
   }
 
-  /** The own ball to publish, or null when this client has no ball in the live round. */
-  ownPose(): OwnPose | null {
-    if (!this.ownsLiveBall()) return null
-    const { x, z, vx, vz } = this.own
-    return { round: this.state!.round, x, z, vx, vz, urgent: this.urgent }
+  // ─── CombatWorld ──────────────────────────────────────────────────────
+  get onslaught(): boolean {
+    return this.gameMode === 'onslaught' && this.mode !== 'attract'
   }
 
-  posted(): void {
-    this.urgent = false
+  raycast(origin: THREE.Vector3, dir: THREE.Vector3, maxDist: number, excludeHandle?: number, worldOnly = false): Hit | null {
+    const ray = new RAPIER.Ray({ x: origin.x, y: origin.y, z: origin.z }, { x: dir.x, y: dir.y, z: dir.z })
+    const hit = this.physics.world.castRayAndGetNormal(ray, maxDist, true, RAPIER.QueryFilterFlags.EXCLUDE_SENSORS, undefined, undefined, undefined, c => {
+      if (c.handle === excludeHandle) return false
+      const t = this.tags.get(c.handle)
+      if (worldOnly) return t?.kind === 'world'
+      if (t?.kind === 'bot' && !this.botById.get(t.id)?.alive) return false
+      if (t?.kind === 'drone' && !this.hornets[t.id]?.alive) return false
+      if (t?.kind === 'player' && !this.player.alive) return false
+      return true
+    })
+    if (!hit) return null
+    const d = hit.timeOfImpact
+    return {
+      point: new THREE.Vector3(origin.x + dir.x * d, origin.y + dir.y * d, origin.z + dir.z * d),
+      normal: new THREE.Vector3(hit.normal.x, hit.normal.y, hit.normal.z),
+      distance: d,
+      tag: this.tags.get(hit.collider.handle),
+      colliderHandle: hit.collider.handle,
+    }
   }
 
-  /** Contacts this client resolved since the last call; send each one before the next pose. */
-  takeHits(): OutgoingHit[] {
-    const hits = this.hits
-    this.hits = []
-    return hits
+  lineOfSight(a: THREE.Vector3, b: THREE.Vector3): boolean {
+    const dir = tmp.subVectors(b, a)
+    const len = dir.length()
+    if (len < 1e-3) return true
+    dir.divideScalar(len)
+    const ray = new RAPIER.Ray({ x: a.x, y: a.y, z: a.z }, { x: dir.x, y: dir.y, z: dir.z })
+    const hit = this.physics.world.castRay(ray, len, true, RAPIER.QueryFilterFlags.EXCLUDE_SENSORS, undefined, undefined, undefined, c => this.tags.get(c.handle)?.kind === 'world')
+    return !hit
   }
 
-  /** A validated `hit`: another owner resolved a contact with the own ball and sent its half. */
-  hit(message: Hit): void {
-    if (!this.ownsLiveBall() || message.round !== this.state!.round) return
-    if (!this.own.receiveHit(message.seat, message.jx, message.jz)) return
-    this.urgent = true
-    // The impulse is half of the shared one, (1 + restitution) * closing / 2.
-    const closing = (2 * Math.hypot(message.jx, message.jz)) / (1 + (this.rules?.restitution ?? 1))
-    if (closing >= BUMP_EFFECT_SPEED) this.bumpEffects(this.remote[message.seat])
+  groundAt(x: number, z: number, fromY: number): number {
+    return this.arena.groundAt(x, z, fromY)
   }
 
-  /** Back to the title orbit; the connection is already closed by the caller. */
-  leave(): void {
-    this.mode = 'attract'
-    this.role = 'spectator'
-    this.state = null
-    for (const seat of SEATS) this.balls[seat].setOwn(false)
-    this.placeAll()
-    this.fx.clear()
+  noise(pos: THREE.Vector3, source: number, radius: number): void {
+    for (const b of this.bots) if (b.alive && b.id !== source && b.pos.distanceTo(pos) < radius) b.hear(pos, source)
   }
 
-  /** The world direction the player is pushing (length at most 1). */
-  setInput(x: number, z: number): void {
-    this.own.setInput(x, z)
+  private get live(): boolean {
+    return this.mode === 'playing' || this.mode === 'attract'
   }
 
-  setQuality(quality: Quality): void {
-    this.renderer.applyQuality(quality)
-    const size = this.renderer.shadowMapSize
-    const shadow = this.arena.sun.shadow
-    shadow.map?.dispose()
-    shadow.map = null
-    shadow.mapSize.set(size, size)
-    // Shadow support is compiled into shaders: recompile after toggling shadows at runtime.
-    this.arena.scene.traverse(obj => {
-      const material = (obj as THREE.Mesh).material
-      for (const m of Array.isArray(material) ? material : material ? [material] : []) m.needsUpdate = true
+  isHuman(target: number): boolean {
+    return this.botById.get(target)?.parts.human ?? false
+  }
+  private nameOf(id: number): string {
+    if (id === 0) return 'YOU'
+    if (id <= -100) return 'HOUND'
+    if (id > 0) return this.botById.get(id)?.name ?? '?'
+    return 'WORLD'
+  }
+  private colorOf(id: number): string {
+    if (id === 0) return '#ffffff'
+    if (id <= -100) return '#3fb8ff'
+    return id > 0 ? (this.botById.get(id)?.visor ?? '#ccc') : '#ccc'
+  }
+
+  damage(target: number, info: DamageInfo): DamageResult {
+    if (!this.live) return { dealt: 0, killed: false, armor: false }
+    if (target === 0) {
+      if (this.mode !== 'playing' || !this.player.alive) return { dealt: 0, killed: false, armor: false }
+      const hadArmor = this.player.armor > 0
+      let amount = info.attacker === 0 ? info.amount * 0.5 : info.amount
+      if (this.onslaught && info.attacker !== 0) amount *= 0.85
+      const r = this.player.damage(amount)
+      if (r.dealt <= 0) return { dealt: 0, killed: false, armor: false }
+      const dx = info.from.x - this.player.position.x
+      const dz = info.from.z - this.player.position.z
+      const worldAngle = Math.atan2(-dx, -dz)
+      this.events.damage(worldAngle - this.player.yaw, r.dealt)
+      this.renderer.fx.damage = Math.min(1, this.renderer.fx.damage + r.dealt / 40)
+      this.trauma = Math.min(1, this.trauma + r.dealt / 90)
+      this.arsenal.punch.pitch += 0.012 * Math.min(2, r.dealt / 10)
+      this.arsenal.punch.roll += (Math.random() - 0.5) * 0.04
+      if (this.hurtT <= 0) {
+        this.audio.play('player_hurt', { volume: 0.75 })
+        this.hurtT = 0.45
+      }
+      if (hadArmor && this.player.armor <= 0) {
+        this.audio.play('armor_break', { volume: 0.8 })
+        this.events.message('ARMOR BROKEN', 'warn')
+      } else if (hadArmor) this.audio.cue('armorHit', 0.6)
+      if (this.onslaught && r.dealt >= 8) this.style = hurtStyle(this.style)
+      const killed = this.player.health <= 0
+      if (killed) this.playerDied(info)
+      return { dealt: r.dealt, killed, armor: this.player.armor > 0 }
+    }
+    const bot = this.botById.get(target)
+    if (!bot || !bot.alive) return { dealt: 0, killed: false, armor: false }
+    if (info.attacker === 0) info = { ...info, amount: info.amount * CONFIG.player.damageScale }
+    const r = bot.takeDamage(info)
+    if (info.attacker === 0 && this.mode === 'playing' && !this.onslaught) this.match = recordShot(this.match, 0, 0, r.dealt)
+    if (r.killed) this.botDied(bot, info)
+    return r
+  }
+
+  damageDrone(id: number, info: DamageInfo): DamageResult {
+    const h = this.hornets[id]
+    if (!h || !h.alive || !this.live) return { dealt: 0, killed: false, armor: false }
+    if (info.attacker === 0) info = { ...info, amount: info.amount * CONFIG.player.damageScale }
+    const r = h.takeDamage(info)
+    if (r.killed) this.enemyKilled(h.pos.clone(), 'hornet', info, 1)
+    return r
+  }
+
+  damageProp(index: number, info: DamageInfo): void {
+    this.props.damage(index, info, this)
+  }
+
+  explode(pos: THREE.Vector3, radius: number, damage: number, attacker: number, source: DamageSource, normal?: THREE.Vector3): void {
+    const scale = radius / 6
+    this.fx.explosion(pos, scale, normal ?? new THREE.Vector3(0, 1, 0))
+    this.fx.debrisBurst(pos, 14 * scale, 8)
+    this.audio.play('explosion', { volume: 1.25 * Math.min(1, 0.5 + scale), pos, jitter: 0.08, ref: 7 })
+    const d = pos.distanceTo(this.eyePos)
+    if (this.mode === 'playing' || this.mode === 'attract') {
+      this.trauma = Math.min(1, this.trauma + Math.max(0, 1 - d / 28) * 0.9 * Math.min(1, scale * 1.4))
+      if (d < radius * 1.7 && this.mode === 'playing') {
+        this.audio.deafen(Math.min(1, 1.2 - d / (radius * 1.7)))
+        this.renderer.fx.flash = Math.max(this.renderer.fx.flash, 0.35 * (1 - d / (radius * 1.7)))
+      }
+    }
+    const hitOne = (id: number, feet: THREE.Vector3, h: number, heavy: boolean) => {
+      const center = tmp2.copy(feet).setY(feet.y + h)
+      const dist = Math.max(0, center.distanceTo(pos) - (heavy ? h * 0.5 : 0))
+      if (dist > radius + 0.5) return
+      if (dist > 1.5 && !this.lineOfSight(pos, center)) return
+      const dmg = splashDamage(damage, radius + 0.5, dist)
+      if (dmg <= 0) return
+      this.damage(id, { attacker, amount: dmg, source, from: pos.clone(), point: center.clone(), splash: true })
+      if (id === 0 && this.player.alive) {
+        const push = center.clone().sub(pos).normalize().multiplyScalar(dmg * 0.14 + 2)
+        push.y = Math.max(push.y, 0) + 3 + dmg * 0.05
+        this.player.impulse(push)
+      }
+    }
+    if (this.player.alive && this.mode === 'playing') hitOne(0, this.player.position, 0.9, false)
+    const friendly = this.onslaught && attacker !== 0 && attacker !== -1
+    for (const b of this.bots) if (b.alive && !(friendly && b.wave)) hitOne(b.id, b.pos, 0.9 * b.scale, b.heavy)
+    for (const h of this.hornets) {
+      if (!h.alive || friendly) continue
+      const dist = h.pos.distanceTo(pos)
+      if (dist < radius + 0.5) this.damageDrone(h.id, { attacker, amount: splashDamage(damage, radius + 0.5, dist), source, from: pos.clone(), splash: true })
+    }
+    this.props.list.forEach((p, i) => {
+      if (!p.alive) return
+      const dist = p.spot.pos.distanceTo(pos)
+      if (dist < radius * 0.9) this.props.damage(i, { attacker, amount: 200, source, from: pos.clone() }, this)
     })
   }
 
-  step(dt: number): void {
-    this.bumpCooldown = Math.max(0, this.bumpCooldown - dt)
-    if (this.mode !== 'online' || !this.ownsLiveBall()) return
-    const others = SEATS.filter(seat => seat !== this.role && this.inPlay(seat)).map(seat => ({ seat, ball: this.remote[seat] }))
-    const wasOut = this.own.out
-    const round = this.state!.round
-    for (const contact of this.own.step(dt, others)) {
-      this.urgent = true
-      this.hits.push({ to: contact.seat, round, jx: contact.jx, jz: contact.jz })
-      if (contact.closing >= BUMP_EFFECT_SPEED) this.bumpEffects(this.remote[contact.seat])
-    }
-    if (this.own.out && !wasOut) {
-      // Optimistic: fall at once; the server's ring-out event confirms it and scores the round.
-      this.urgent = true
-      this.ownFell = true
-      this.audio.play('fall')
-      this.fx.burst(new THREE.Vector3(this.own.x, 0.5, this.own.z), SEAT_COLORS[this.role as Seat], 30, 7)
+  fireRocket(owner: number, origin: THREE.Vector3, dir: THREE.Vector3, excludeHandle: number): void {
+    const mesh = rocketMesh()
+    mesh.position.copy(origin)
+    mesh.lookAt(origin.clone().add(dir))
+    mesh.rotateY(Math.PI)
+    this.scene.add(mesh)
+    const speed = WEAPONS.rocket.projectileSpeed ?? 44
+    this.rockets.push({ pos: origin.clone(), vel: dir.clone().multiplyScalar(owner === 0 ? speed : speed * 0.62), owner, exclude: excludeHandle, life: 5, mesh, loop: this.audio.loop('rocket_loop', 0.5, origin), trail: 0 })
+  }
+
+  fireProjectile(owner: number, origin: THREE.Vector3, dir: THREE.Vector3, kind: ProjectileKind): void {
+    this.projectiles.push({ pos: origin.clone(), vel: dir.clone().multiplyScalar(PROJ[kind].speed), owner, kind, life: 4 })
+  }
+
+  bossPhase(phase: number, at: THREE.Vector3): void {
+    this.slowmoT = 1.3
+    this.trauma = Math.min(1, this.trauma + 0.6)
+    this.audio.play('boss_roar', { volume: 1.2, pos: at, ref: 12 })
+    this.fx.slamWave(at, 8)
+    this.events.wave(phase === 2
+      ? { title: 'PHASE II', subtitle: 'THE WARDEN IS ENRAGED · DRONES DEPLOYED', kind: 'phase' }
+      : { title: 'PHASE III', subtitle: 'CORE EXPOSED · AIM FOR THE CHEST', kind: 'phase' })
+  }
+
+  bossSlam(at: THREE.Vector3, radius: number, damage: number, attacker: number): void {
+    this.fx.slamWave(at, radius)
+    this.audio.play('boss_slam', { volume: 1.3, pos: at, ref: 10 })
+    const d = this.player.position.distanceTo(at)
+    this.trauma = Math.min(1, this.trauma + Math.max(0, 1 - d / 30))
+    if (this.player.alive && this.mode === 'playing' && d < radius && this.player.grounded) {
+      const dmg = damage * (1 - d / radius) + 8
+      this.damage(0, { attacker, amount: dmg, source: 'slam', from: at.clone(), splash: true })
+      const push = this.player.position.clone().sub(at).setY(0).normalize().multiplyScalar(9)
+      push.y = 5
+      this.player.impulse(push)
     }
   }
 
-  render(frameSeconds: number): void {
-    this.time += frameSeconds
-    const state = this.state
-    if (this.mode === 'attract' || !state) {
-      this.cam.orbit(frameSeconds)
-      for (const seat of SEATS) {
-        this.balls[seat].root.visible = seat === 'p1' || seat === 'p2'
-        this.balls[seat].update(this.spawn[seat].x, this.spawn[seat].z, 0, 0, false, frameSeconds, this.time)
+  summonDrones(at: THREE.Vector3, count: number): void {
+    for (let i = 0; i < count; i += 1) {
+      const h = this.hornets.find(x => !x.alive && !x.falling)
+      if (!h) return
+      const p = at.clone().add(new THREE.Vector3((Math.random() - 0.5) * 6, Math.random() * 2, (Math.random() - 0.5) * 6))
+      this.fx.spawnPortal(p, 0.6)
+      h.spawn(p)
+    }
+    this.audio.play('spawn_in', { volume: 0.9, pos: at })
+  }
+
+  stomp(at: THREE.Vector3, weight: number): void {
+    this.fx.stompDust(at, weight * 1.6)
+    const d = at.distanceTo(this.player.position)
+    if (d < 40) {
+      this.audio.play('mech_stomp', { volume: 0.5 + weight * 0.6, pos: at, jitter: 0.08, ref: 6 })
+      this.trauma = Math.min(1, this.trauma + Math.max(0, 1 - d / 26) * 0.18 * weight)
+    }
+  }
+
+  // ─── match flow ───────────────────────────────────────────────────────
+  private chooseSpawn(forId: number, minDist = 0): { pos: THREE.Vector3; yaw: number } {
+    const enemies: THREE.Vector3[] = []
+    if (forId !== 0 && this.player.alive && this.mode !== 'attract') enemies.push(this.player.position)
+    for (const b of this.bots) if (b.alive && b.id !== forId) enemies.push(b.pos)
+    for (const h of this.hornets) if (h.alive && forId === 0) enemies.push(h.pos)
+    const scored = this.arena.spawns.map(s => {
+      let min = Infinity
+      for (const e of enemies) min = Math.min(min, e.distanceTo(s))
+      let visible = false
+      for (const e of enemies) {
+        if (e.distanceTo(s) < 40 && this.lineOfSight(tmp.copy(s).setY(s.y + 1.6), tmp2.copy(e).setY(e.y + 1.5))) {
+          visible = true
+          break
+        }
+      }
+      const tooClose = min < minDist ? -60 : 0
+      return { s, score: min + (visible ? -25 : 0) + tooClose + Math.random() * 8 }
+    })
+    scored.sort((a, b) => b.score - a.score)
+    const pos = scored[0].s.clone()
+    return { pos, yaw: Math.atan2(pos.x, pos.z) }
+  }
+
+  /** Onslaught: spawn somewhere 14–40 m from the player, preferably out of sight. */
+  private waveSpawnPoint(): THREE.Vector3 {
+    const pp = this.player.position
+    const eye = tmp3.copy(pp).setY(pp.y + 1.6)
+    const cands = this.arena.spawns.map(s => {
+      const d = s.distanceTo(pp)
+      const vis = d < 45 && this.lineOfSight(tmp.copy(s).setY(s.y + 1.4), eye)
+      const taken = this.pending.some(p => p.pos.distanceTo(s) < 2.5) || this.bots.some(b => b.alive && b.pos.distanceTo(s) < 2.5)
+      return { s, score: (d < 14 ? -80 : 0) + (d > 40 ? -20 : 0) + (vis ? -15 : 0) + (taken ? -50 : 0) + Math.random() * 20 }
+    })
+    cands.sort((a, b) => b.score - a.score)
+    return cands[0].s.clone()
+  }
+
+  private enterAttract(): void {
+    this.mode = 'attract'
+    this.audio.restoreWorld()
+    this.audio.setPaused(false)
+    this.clearWorld()
+    this.player.alive = false
+    this.player.body.setNextKinematicTranslation({ x: 0, y: -80, z: 0 })
+    this.player.body.setTranslation({ x: 0, y: -80, z: 0 }, true)
+    this.arsenal.holder.visible = false
+    for (const b of this.dmBots.slice(0, 6)) {
+      const s = this.chooseSpawn(b.id)
+      b.spawn(s.pos, s.yaw)
+    }
+  }
+
+  private clearWorld(): void {
+    for (const r of this.rockets) {
+      r.loop?.stop()
+      this.scene.remove(r.mesh)
+    }
+    this.rockets = []
+    this.projectiles = []
+    for (const g of this.grenadesLive) this.scene.remove(g.mesh)
+    this.grenadesLive = []
+    this.shards = []
+    this.pending = []
+    this.spawnQueue = []
+    this.fx.clear()
+    this.fx.clearDecals()
+    this.props.reset()
+    this.pickups.reset()
+    for (const b of this.bots) b.hide()
+    for (const h of this.hornets) h.hide()
+    this.boss = null
+    this.endOverdrive(true)
+  }
+
+  start(mode: GameMode = this.gameMode): void {
+    tuning.activate('run')
+    this.audio.restoreWorld()
+    this.audio.setPaused(false)
+    this.clearWorld()
+    this.teardownWarzone()
+    this.driving = null
+    this.dropPhase = 'none'
+    this.dropDeath = false
+    this.gameMode = mode
+    this.resetRunState(mode)
+    // Warzone battle (AI 대전 / 멀티 대전): infiltration → jet explosion → parachute drop.
+    if (this.warzoneBattle) {
+      this.beginWarzoneDrop()
+      return
+    }
+    // 싱글 대전 (solo): no AI at all — just the drop, the huge map and vehicles.
+    if (this.warMode === 'single' && this.dropEnabled) {
+      this.beginWarzoneDrop()
+      return
+    }
+    if (mode === 'onslaught') {
+      this.ensurePool()
+      if (this.arsenal.slots.rocket.owned) this.arsenal.slots.rocket.owned = false
+      this.beginArenaMatch(mode)
+    } else {
+      this.ensureDmSentinels()
+      this.beginArenaMatch(mode)
+    }
+  }
+
+  /** Warzone battle = AI 대전 or 멀티 대전 (the drop sequence always plays). */
+  get warzoneBattle(): boolean {
+    return this.warMode === 'ai' || this.warMode === 'multi'
+  }
+
+  /** When false, the arena modes (Onslaught / classic Deathmatch) start directly without a drop. */
+  dropEnabled = true
+
+  /** Shared per-run reset for every start path. */
+  private resetRunState(mode: GameMode): void {
+    const count = Math.min(CONFIG.bots.count, this.dmBots.length)
+    this.match = { ...createMatch(this.dmBots.slice(0, count).map(b => b.name)), unranked: tuning.unranked }
+    this.renderer.fx.damage = 0
+    this.renderer.fx.lowHealth = 0
+    this.perks = {}
+    this.applyPerks()
+    this.player.maxArmor = CONFIG.player.maxArmor
+    this.arsenal.reset()
+    this.style = newStyle()
+    this.kills = this.headshots = this.shots = this.hits = 0
+    this.runTime = 0
+    this.wave = 0
+    this.wavePhase = 'none'
+    this.lastKillWeapons = []
+    this.grenades = 2
+    this.player.protect = 0
+    this.slowmo = 1
+    this.killerId = -1
+    this.audio.startAmbience()
+    this.audio.playMusic('combat', 2.5, true)
+    void mode
+  }
+
+  /** Classic arena start (Onslaught waves / bot Deathmatch) — countdown, then play. */
+  private beginArenaMatch(mode: GameMode): void {
+    if (mode === 'deathmatch') {
+      if (this.stageGate.isReady(3)) this.upgradeRocket()
+      const count = Math.min(CONFIG.bots.count, this.dmBots.length)
+      const s = this.chooseSpawn(0)
+      this.player.spawn(s.pos, s.yaw)
+      for (const b of this.dmBots.slice(0, count)) {
+        const bs = this.chooseSpawn(b.id)
+        b.spawn(bs.pos, bs.yaw)
+      }
+    }
+    this.mode = 'countdown'
+    this.countdownT = 3.2
+    this.lastCount = 4
+    void this.stageGate.ensure(2)
+  }
+
+  /** Remove the warzone map + vehicles (back to the container arena). */
+  private teardownWarzone(): void {
+    if (!this.world) return
+    this.scene.remove(this.world.group)
+    this.world.dispose()
+    this.world = null
+    for (const v of this.vehicles) {
+      this.scene.remove(v.root)
+      v.dispose(this.physics)
+    }
+    this.vehicles.length = 0
+    this.driving = null
+    this.zoneRadius = 0
+    this.zoneWall.visible = false
+    this.zoneRing.visible = false
+    for (const m of this.batteryMeshes) this.scene.remove(m)
+    this.batteryMeshes = []
+    this.lamp.visible = false
+    const fog = this.scene.fog as THREE.FogExp2
+    fog.density = 0.016
+    this.camera.far = 600
+    this.camera.updateProjectionMatrix()
+  }
+
+  private upgradeRocket(): void {
+    if (this.rocketUpgraded) return
+    this.arsenal.upgradeRocket()
+    this.rocketUpgraded = true
+  }
+
+  // ─── Warzone: procedural map, skyfall drop, vehicles ─────────────────────
+
+  /** (Re)build the open warzone from the current map parameters. Called on match start. */
+  buildWarzone(params?: MapParams): void {
+    if (params) this.worldParams = { ...params }
+    if (this.world) {
+      this.scene.remove(this.world.group)
+      this.world.dispose()
+      this.world = null
+    }
+    for (const v of this.vehicles) {
+      this.scene.remove(v.root)
+      v.dispose(this.physics)
+    }
+    this.vehicles.length = 0
+    this.world = buildWorldMap(this.physics, this.libRef, this.worldParams)
+    this.scene.add(this.world.group)
+    // Fog + sky for a huge map: the container arena fog would white-out at 200 m.
+    const fog = this.scene.fog as THREE.FogExp2
+    fog.density = 0.00055
+    this.camera.far = Math.max(600, this.worldParams.size * 2.6)
+    this.camera.updateProjectionMatrix()
+    this.spawnVehicles()
+  }
+
+  private libRef!: Library
+
+  /** Spawn the drivable fleet across the base, villages and roads ("차량 운전 많이"). */
+  private spawnVehicles(): void {
+    if (!this.world) return
+    const kinds: VehicleKind[] = ['buggy', 'jeep', 'truck', 'buggy', 'jeep', 'buggy', 'truck', 'jeep', 'buggy', 'jeep', 'truck', 'buggy']
+    const spots = this.world.vehicleSpawns
+    const n = Math.min(kinds.length + 4, spots.length)
+    for (let i = 0; i < n; i += 1) {
+      const s = spots[i % spots.length]
+      const kind = kinds[i % kinds.length]
+      const v = new Vehicle(kind, this.physics, s.pos.clone(), s.yaw)
+      this.tags.set(v.collider.handle, { kind: 'vehicle', id: this.vehicles.length })
+      this.scene.add(v.root)
+      this.vehicles.push(v)
+    }
+  }
+
+  /** Spawn an extra vehicle at a world position (admin panel / AI system). */
+  addVehicle(kind: VehicleKind, at: THREE.Vector3, yaw = 0): Vehicle {
+    const v = new Vehicle(kind, this.physics, at.clone(), yaw)
+    this.tags.set(v.collider.handle, { kind: 'vehicle', id: this.vehicles.length })
+    this.scene.add(v.root)
+    this.vehicles.push(v)
+    return v
+  }
+
+  /** Skyfall opening: black fade -> infiltration flight -> jet explosion -> free-fall (F = chute). */
+  private beginWarzoneDrop(): void {
+    this.buildWarzone()
+    const w = this.world!
+    this.ensurePool()
+    // Drop target: a road point 250–600 m out, or a random field point.
+    const cand = w.spawns[Math.floor(Math.random() * w.spawns.length)]
+    this.dropTarget.set(cand.x + (Math.random() - 0.5) * 160, 0, cand.z + (Math.random() - 0.5) * 160)
+    const gy = w.heightAt(this.dropTarget.x, this.dropTarget.z)
+    this.dropTarget.y = gy
+    const startPos = new THREE.Vector3(this.dropTarget.x - 260, gy + 320, this.dropTarget.z - 180)
+    this.player.spawn(startPos, Math.atan2(startPos.x - this.dropTarget.x, startPos.z - this.dropTarget.z))
+    this.player.armor = this.player.maxArmor
+    this.player.falling = true
+    this.player.parachute = false
+    this.player.velocity.set(9, -2, 6)
+    this.dropPhase = 'infiltrate'
+    this.dropT = 0
+    this.dropDeath = false
+    // 대기섬(lobby island): remote players/AI wait here before the drop (multiplayer layer reads this).
+    this.events.message('대기섬에서 출발 — 화면이 암전됩니다…', 'info')
+    this.mode = 'countdown'
+    this.countdownT = 4.6
+    this.lastCount = 99
+    this.events.message('북한 영공 침투 중… 전투기 편대와 함께 비행 중', 'info')
+    this.audio.play('match_start', { volume: 0.9, jitter: 0 })
+    this.applyKoreanTimeWeather()
+    this.initZone()
+    void this.stageGate.ensure(2)
+  }
+
+  /** Per-step drop logic: infiltration flight, explosion, free-fall, chute steer, landing/death. */
+  private stepDrop(dt: number): void {
+    if (this.dropPhase === 'none' || this.dropPhase === 'landed') return
+    this.dropT += dt
+    const p = this.player
+    if (this.dropPhase === 'infiltrate') {
+      // Hold altitude, drift toward the drop zone.
+      p.velocity.y += (0 - p.velocity.y) * Math.min(1, dt * 2)
+      const toT = tmp.copy(this.dropTarget).sub(p.position).setY(0)
+      const dist = toT.length()
+      toT.normalize()
+      p.velocity.x += (toT.x * 14 - p.velocity.x) * Math.min(1, dt * 1.4)
+      p.velocity.z += (toT.z * 14 - p.velocity.z) * Math.min(1, dt * 1.4)
+      if (this.dropT > 1.1 && this.dropT < 2.6) this.events.message('경고: 북한 영공 진입 · 적 전투기 접근 중!', 'warn')
+      if (this.dropT >= 2.6) {
+        // The jet explodes: flash, shockwave, and the fall begins.
+        this.dropPhase = 'freefall'
+        this.renderer.fx.flash = 1
+        this.trauma = 1
+        this.fx.explosion(p.position.clone().add(new THREE.Vector3(3, 2, 3)), 2.4, UP)
+        this.audio.play('explosion', { volume: 1.4, jitter: 0 })
+        this.events.message('전투기 피격! 추락 중 — [F]를 눌러 낙하산을 펼쳐라!', 'warn')
+        p.velocity.set(p.velocity.x * 0.4, -6, p.velocity.z * 0.4)
+      }
+      void dist
+      return
+    }
+    if (this.dropPhase === 'freefall' || this.dropPhase === 'chute') {
+      // F deploys the parachute. Miss it and the ground ends the argument.
+      if (!p.parachute && this.input.consume('parachute')) {
+        p.parachute = true
+        this.dropPhase = 'chute'
+        this.audio.play('land', { volume: 0.7, jitter: 0 })
+        this.events.message('낙하산 전개! WASD로 조종해 안전하게 착륙하라', 'good')
+      }
+      if (p.parachute) {
+        const sin = Math.sin(p.yaw)
+        const cos = Math.cos(p.yaw)
+        const wx = this.input.move.x * cos - this.input.move.y * sin
+        const wz = -this.input.move.x * sin - this.input.move.y * cos
+        p.chuteDrift.set(wx * 9, 0, wz * 9)
+      }
+      const gy = this.world ? this.world.heightAt(p.position.x, p.position.z) : 0
+      const agl = p.position.y - gy
+      if (agl < 90 && !p.parachute) {
+        this.events.message('낙하산이 없다! [F] 키를 눌러라!', 'warn')
+      }
+      if (p.grounded && p.alive) {
+        this.dropPhase = 'landed'
+        const impact = Math.abs(p.velocity.y)
+        if (p.parachute || impact < 16) {
+          if (!p.parachute) p.health = Math.max(20, p.health - Math.round(impact * 1.4))
+          this.events.message('착륙 완료! 전장 투입 — 차량은 [E]로 탑승', 'good')
+          this.audio.play('match_start', { volume: 0.7, jitter: 0 })
+        } else {
+          this.dropDeath = true
+          // No parachute = death. Route through playerDied directly so it works in every mode
+          // (damage() refuses hits outside 'playing', and the drop lands during countdown).
+          this.mode = 'playing'
+          this.playerDied({ attacker: -1, amount: 9999, source: 'fall', from: p.position.clone(), point: p.position.clone(), splash: true } as DamageInfo)
+          this.events.message('낙하산을 펼치지 못해 추락사…', 'warn')
+        }
+        this.beginCombatAfterDrop()
+      }
+    }
+  }
+
+  /** After touchdown: spawn the AI opposition and hand control to the wave director. */
+  private beginCombatAfterDrop(): void {
+    if (this.dropDeath) return // death flow handles the rest (respawn / game over per mode)
+    this.mode = 'playing'
+    this.onLanded?.()
+    if (this.warzoneBattle) {
+      // AI 대전 / 멀티 대전: AI soldiers (+ remote players in multiplayer) fight it out.
+      const count = this.warMode === 'ai' ? 14 : 8
+      this.spawnAiSoldiers(count + this.aiSoldiers, true)
+      this.wave = 0
+      this.wavePhase = 'none'
+      return
+    }
+    if (this.warMode === 'single') {
+      // 싱글 대전 (solo drop): no AI, no waves — explore the warzone and drive.
+      this.spawnAiSoldiers(this.aiSoldiers, true)
+      this.wave = 0
+      this.wavePhase = 'none'
+      return
+    }
+    // Classic arena Onslaught after the drop.
+    this.wave = 0
+    this.wavePhase = 'none'
+    this.beginWave(0)
+  }
+
+  /**
+   * Site-owned AI: fill free Onslaught scrapper slots with enemy soldiers around the player.
+   * The same hook backs the AI battle mode and the admin "AI 추가" panel.
+   */
+  spawnAiSoldiers(n: number, hostile = true): number {
+    this.ensurePool()
+    let spawned = 0
+    const pp = this.player.position
+    for (const b of this.waveBots.scrapper) {
+      if (spawned >= n) break
+      if (b.alive) continue
+      const a = Math.random() * Math.PI * 2
+      const d = hostile ? 26 + Math.random() * 60 : 12 + Math.random() * 20
+      const x = pp.x + Math.cos(a) * d
+      const z = pp.z + Math.sin(a) * d
+      const gy = this.world ? this.world.heightAt(x, z) : this.arena.groundAt(x, z, pp.y + 4)
+      b.spawn(new THREE.Vector3(x, gy, z), Math.atan2(pp.x - x, pp.z - z))
+      b.wave = true
+      spawned += 1
+    }
+    if (spawned > 0) this.events.message(`AI 병사 ${spawned}명 투입${hostile ? ' (적대)' : ' (아군)'}`)
+    return spawned
+  }
+
+  /** Nearest vehicle within interaction range (for the E prompt). */
+  nearestVehicle(maxDist = 4.2): Vehicle | null {
+    let best: Vehicle | null = null
+    let bd = maxDist
+    for (const v of this.vehicles) {
+      if (v.destroyed) continue
+      const d = v.pos.distanceTo(this.player.position)
+      if (d < bd) {
+        bd = d
+        best = v
+      }
+    }
+    return best
+  }
+
+  private enterVehicle(v: Vehicle): void {
+    this.driving = v
+    v.driverId = 0
+    v.occupied = true
+    this.player.falling = false
+    this.events.message(`${VEHICLE_STATS[v.kind].name} 탑승 — WASD 운전 · Space 브레이크 · E 하차`, 'good')
+    this.audio.play('weapon_switch', { volume: 0.8 })
+  }
+
+  private exitVehicle(): void {
+    const v = this.driving
+    if (!v) return
+    this.driving = null
+    v.driverId = -1
+    v.occupied = false
+    const seat = v.driverSeat
+    const gy = this.world ? this.world.heightAt(seat.x, seat.z) : seat.y - 1.1
+    this.player.spawn(new THREE.Vector3(seat.x, Math.max(gy, seat.y - 1.1), seat.z), v.yaw)
+    this.player.health = Math.min(this.player.maxHealth, Math.max(1, this.player.health))
+    this.events.message('하차 완료')
+  }
+
+  /** Per-step vehicle driving for the local player. */
+  private stepDriving(dt: number): void {
+    if (!this.driving) {
+      if (this.input.consume('vehicle') && this.player.alive && this.mode === 'playing' && this.dropPhase !== 'freefall' && this.dropPhase !== 'chute' && this.dropPhase !== 'infiltrate') {
+        const v = this.nearestVehicle()
+        if (v) this.enterVehicle(v)
+      }
+      return
+    }
+    const v = this.driving
+    if (this.input.consume('vehicle')) {
+      this.exitVehicle()
+      return
+    }
+    const throttle = this.input.move.y
+    const steer = -this.input.move.x
+    const handbrake = this.input.held('jump')
+    const groundAt = (x: number, z: number, y: number) => (this.world ? this.world.heightAt(x, z) : this.arena.groundAt(x, z, y))
+    const blocked = (x: number, z: number) => {
+      if (this.world && (Math.abs(x) > this.world.size / 2 - 4 || Math.abs(z) > this.world.size / 2 - 4)) return true
+      const gy = groundAt(x, z, v.pos.y + 3)
+      if (gy < this.world!.waterLevel + 0.2) return true
+      return this.world!.obstacles.some(o => Math.hypot(o.x - x, o.z - z) < o.r + 1.3)
+    }
+    v.step(dt, { throttle, steer, handbrake }, groundAt, blocked)
+    // The player capsule rides along (hidden inside the vehicle).
+    const seat = v.center.clone()
+    seat.y = v.pos.y + 1.1
+    this.player.position.copy(seat)
+    this.player.prevPosition.copy(seat)
+    this.player.velocity.set(0, 0, 0)
+    this.player.body.setTranslation({ x: seat.x, y: seat.y + 0.9, z: seat.z }, true)
+    this.player.body.setNextKinematicTranslation({ x: seat.x, y: seat.y + 0.9, z: seat.z })
+    this.player.yaw = v.yaw
+    if (Math.abs(v.speed) > 4 && Math.random() < dt * 8) this.fx.stompDust(v.pos.clone(), 0.35)
+  }
+
+
+  // ─── Zone (자기장) / weather (한국 시간) / battery ──────────────────────
+
+  get zoneOutside(): boolean {
+    if (!this.world || this.zoneRadius <= 0) return false
+    const dx = this.player.position.x - this.zoneCenter.x
+    const dz = this.player.position.z - this.zoneCenter.z
+    return Math.hypot(dx, dz) > this.zoneRadius
+  }
+
+  /** Current zone DPS (0 when inside / inactive). */
+  get zoneDpsNow(): number {
+    return this.zoneOutside ? this.zoneDps : 0
+  }
+
+  private initZone(): void {
+    if (!this.world) return
+    const half = this.world.size / 2
+    this.zoneMaxRadius = half * 0.92
+    this.zoneRadius = this.zoneMaxRadius
+    this.zoneCenter.set(this.player.position.x * 0.3, 0, this.player.position.z * 0.3)
+    this.zoneTargetRadius = this.zoneMaxRadius * 0.55
+    this.zoneDps = 2
+    this.zonePhase = 'wait'
+    this.zoneT = 0
+    this.zoneWarned = false
+    this.zoneWall.visible = true
+    this.zoneRing.visible = true
+    this.events.message('자기장이 곧 수축합니다 — 원 안에 머무르세요!', 'warn')
+  }
+
+  private stepZone(dt: number): void {
+    if (!this.world || this.zoneRadius <= 0) return
+    this.zoneT -= dt
+    if (this.zonePhase === 'wait') {
+      if (this.zoneT <= 0) {
+        this.zonePhase = 'shrink'
+        this.zoneT = 14
+        this.events.message(`자기장 수축 시작! 반경 ${Math.round(this.zoneTargetRadius)}m로 좁아집니다`, 'warn')
+      }
+    } else if (this.zonePhase === 'shrink') {
+      const k = Math.min(1, dt / Math.max(1, this.zoneT))
+      this.zoneRadius += (this.zoneTargetRadius - this.zoneRadius) * Math.min(1, dt * 0.14 + k * 0.2)
+      if (this.zoneT <= 0 || Math.abs(this.zoneRadius - this.zoneTargetRadius) < 1) {
+        this.zoneRadius = this.zoneTargetRadius
+        this.zonePhase = 'hold'
+        this.zoneT = 10
+        this.zoneDps = Math.min(18, this.zoneDps + 2.5)
+        this.events.message(`자기장 DPS ${this.zoneDps.toFixed(1)} — 다음 수축까지 10초`, 'warn')
       }
     } else {
-      const now = performance.now() / 1000
-      const radius = this.rules?.arena_radius ?? 10
-      let own: Point | null = null
-      for (const seat of SEATS) {
-        const seatState = state.seats[seat]
-        const shown = state.phase === 'waiting' || state.phase === 'countdown' ? seatState.connected : seatState.playing
-        this.balls[seat].root.visible = shown
-        if (!shown) continue
-        const mine = seat === this.role
-        if (!mine) this.remote[seat].update(now, frameSeconds)
-        const ball: Motion = mine ? this.own : this.remote[seat]
-        // Fall as soon as the owner's report crosses the edge; the server confirms with `out`.
-        const out = seatState.out || (mine ? this.own.out : this.remote[seat].reportedOutside(radius))
-        this.balls[seat].update(ball.x, ball.z, ball.vx, ball.vz, out, frameSeconds, this.time)
-        if (mine && seatState.playing) own = ball
+      if (this.zoneT <= 0) {
+        // Next circle: shift centre inside the current circle, shrink further.
+        const ang = Math.random() * Math.PI * 2
+        const shift = this.zoneRadius * 0.35
+        this.zoneCenter.x += Math.cos(ang) * shift
+        this.zoneCenter.z += Math.sin(ang) * shift
+        this.zoneTargetRadius = Math.max(60, this.zoneRadius * 0.55)
+        this.zonePhase = 'shrink'
+        this.zoneT = 14
+        this.events.message('자기장 수축 시작!', 'warn')
       }
-      this.cam.update(own, frameSeconds, this.reducedMotion)
-      this.countdownBeep(state)
     }
-    this.fx.update(frameSeconds)
-    this.renderer.render(this.arena.scene, this.cam.camera)
-  }
-
-  private ownsLiveBall(): boolean {
-    const state = this.state
-    if (!state || this.role === 'spectator' || state.phase !== 'live') return false
-    const seat = state.seats[this.role]
-    return seat.playing && !seat.out
-  }
-
-  private inPlay(seat: Seat): boolean {
-    const value = this.state?.seats[seat]
-    return !!value && value.playing && !value.out
-  }
-
-  private placeAll(): void {
-    for (const seat of SEATS) this.remote[seat].place(this.spawn[seat].x, this.spawn[seat].z)
-    if (this.role !== 'spectator') this.own.place(this.spawn[this.role].x, this.spawn[this.role].z)
-    this.urgent = false
-    this.hits = []
-    this.ownFell = false
-  }
-
-  private bumpEffects(other: Motion): void {
-    if (this.bumpCooldown > 0) return
-    this.bumpCooldown = BUMP_EFFECT_COOLDOWN
-    this.audio.play('bump')
-    this.fx.burst(new THREE.Vector3((this.own.x + other.x) / 2, 0.8, (this.own.z + other.z) / 2), '#ffffff', 16, 5)
-    this.cam.addShake(CONFIG.look.bumpShake)
-  }
-
-  private countdownBeep(state: RoomState): void {
-    const count = state.phase === 'countdown' ? Math.ceil(this.phaseSeconds()) : 0
-    if (count > 0 && count !== this.lastCount) this.audio.play('count')
-    this.lastCount = count
-  }
-
-  private onEvent(state: RoomState): void {
-    const { kind, seat } = state.event
-    if (kind === 'round') {
-      this.audio.play('go')
-    } else if (kind === 'ringout' && seat && seat !== this.role) {
-      const ball = this.remote[seat]
-      this.audio.play('fall')
-      this.fx.burst(new THREE.Vector3(ball.x, 0.5, ball.z), SEAT_COLORS[seat], 30, 7)
-    } else if (kind === 'ringout' && seat === this.role && !this.ownFell) {
-      // The server saw the own ball cross before this client did (for example after a reconnect).
-      this.audio.play('fall')
-    } else if (kind === 'match') {
-      this.audio.play(this.role === 'spectator' || state.winner === this.role ? 'win' : 'lose')
-      if (state.winner) this.fx.burst(new THREE.Vector3(0, 1, 0), SEAT_COLORS[state.winner], 60, 10)
+    // Wall visuals follow the circle.
+    const cy = this.player.position.y + 30
+    this.zoneWall.position.set(this.zoneCenter.x, cy, this.zoneCenter.z)
+    this.zoneWall.scale.set(this.zoneRadius, 1, this.zoneRadius)
+    this.zoneWall.material.opacity = 0.16 + Math.sin(this.time * 2.2) * 0.05
+    this.zoneRing.position.set(this.zoneCenter.x, (this.world?.heightAt(this.zoneCenter.x, this.zoneCenter.z) ?? 0) + 0.4, this.zoneCenter.z)
+    this.zoneRing.rotation.x = Math.PI / 2
+    this.zoneRing.scale.setScalar(Math.max(1, this.zoneRadius))
+    // Damage outside.
+    if (this.zoneOutside && this.player.alive && this.mode === 'playing') {
+      if (!this.zoneWarned) {
+        this.zoneWarned = true
+        this.events.message('자기장 밖입니다! 안전 구역으로 이동하세요!', 'warn')
+      }
+      this.damage(0, { attacker: -1, amount: this.zoneDps * dt, source: 'fall', from: this.player.position.clone(), point: this.player.position.clone(), splash: true })
+    } else if (!this.zoneOutside) {
+      this.zoneWarned = false
     }
-    this.hooks.event(kind, state)
+  }
+
+  /** 한국 시간 기준 날씨·낮/밤. 밤이면 배터리 아이템이 스폰되고 램프가 켜집니다. */
+  private applyKoreanTimeWeather(): void {
+    const now = new Date()
+    const kstHour = (now.getUTCHours() + 9) % 24
+    const month = now.getUTCMonth()
+    const day = now.getUTCDate()
+    // Deterministic pseudo-weather from the KST date (same for everyone that day).
+    const seed = month * 31 + day
+    const r = ((seed * 9301 + 49297) % 233280) / 233280
+    let weather = '맑음'
+    if (r < 0.18) weather = '비'
+    else if (r < 0.26) weather = '눈'
+    else if (r < 0.34) weather = '안개'
+    else if (r < 0.44) weather = '흐림'
+    this.weatherKind = weather
+    const isNight = kstHour >= 19 || kstHour < 6
+    const isDusk = kstHour >= 17 && kstHour < 19
+    this.nightK = isNight ? 1 : isDusk ? 0.45 : 0
+    const sun = this.arena.sun
+    const fog = this.scene.fog as THREE.FogExp2
+    if (this.world) {
+      fog.density = weather === '안개' ? 0.0042 : weather === '비' || weather === '눈' ? 0.0016 : 0.00055
+    }
+    if (isNight) {
+      sun.intensity = 0.22
+      sun.color.set('#7d92c8')
+      ;(this.scene.background as THREE.Color | null)?.set?.('#0b1226')
+    } else if (isDusk) {
+      sun.intensity = 1.1
+      sun.color.set('#ff9a5c')
+    } else if (weather === '흐림' || weather === '비') {
+      sun.intensity = 1.4
+      sun.color.set('#aebdd0')
+    } else {
+      sun.intensity = 3.5
+      sun.color.set('#ffb98a')
+    }
+    if (weather === '눈') sun.color.set('#dfe8ff')
+    this.spawnBatteries(isNight || isDusk)
+    this.events.message(`한국 시간 ${kstHour}시 · 날씨: ${weather}${isNight ? ' · 밤 — 배터리 아이템을 찾으세요' : isDusk ? ' · 저녁 — 배터리가 필요합니다' : ''}`)
+  }
+
+  private spawnBatteries(enabled: boolean): void {
+    for (const m of this.batteryMeshes) {
+      this.scene.remove(m)
+      ;(m.geometry as THREE.BufferGeometry).dispose()
+      ;(m.material as THREE.Material).dispose()
+    }
+    this.batteryMeshes = []
+    if (!enabled || !this.world) return
+    const w = this.world
+    const mat = new THREE.MeshBasicMaterial({ color: new THREE.Color(0.4, 2.2, 0.8), toneMapped: false })
+    const geo = new THREE.BoxGeometry(0.22, 0.34, 0.22)
+    const spots = w.spawns.slice(0, 14)
+    for (const s of spots) {
+      const m = new THREE.Mesh(geo, mat)
+      m.position.set(s.x + 1.2, s.y + 0.8, s.z + 1.2)
+      this.scene.add(m)
+      this.batteryMeshes.push(m)
+    }
+    this.battery = Math.max(this.battery, 0.55)
+  }
+
+  private stepBattery(dt: number): void {
+    const dark = this.nightK > 0.3
+    if (dark && this.player.alive && (this.mode === 'playing' || this.mode === 'countdown')) {
+      this.battery = Math.max(0, this.battery - dt * 0.012)
+    }
+    this.lamp.visible = dark && this.battery > 0.02 && this.player.alive
+    this.lamp.intensity = this.lamp.visible ? 60 * Math.min(1, this.battery * 3) : 0
+    // Collect nearby batteries.
+    if (this.player.alive) {
+      for (let i = this.batteryMeshes.length - 1; i >= 0; i -= 1) {
+        const m = this.batteryMeshes[i]
+        m.rotation.y += dt * 2
+        m.position.y += Math.sin(this.time * 3 + i) * dt * 0.08
+        if (m.position.distanceTo(this.player.position.clone().setY(this.player.position.y + 1)) < 1.6) {
+          this.battery = Math.min(1, this.battery + 0.45)
+          this.events.pickup('배터리 +45% (램프)', '#5cff8a')
+          this.audio.play('pickup_health', { volume: 0.8 })
+          this.scene.remove(m)
+          this.batteryMeshes.splice(i, 1)
+        }
+      }
+    }
+  }
+
+  setDifficulty(d: BotDifficulty): void {
+    this.difficulty = d
+    const cfg = CONFIG.bots as unknown as Record<string, number>
+    if (d === 'easy') { cfg.aimError = 0.095; cfg.reaction = 0.75; cfg.damage = 4; cfg.burstPause = 0.9 }
+    else if (d === 'hard') { cfg.aimError = 0.036; cfg.reaction = 0.28; cfg.damage = 9; cfg.burstPause = 0.4 }
+    else if (d === 'nightmare') { cfg.aimError = 0.022; cfg.reaction = 0.16; cfg.damage = 12; cfg.burstPause = 0.25 }
+    else { cfg.aimError = 0.052; cfg.reaction = 0.42; cfg.damage = 7; cfg.burstPause = 0.55 }
+    this.events.message(`AI 난이도: ${d === 'easy' ? '쉬움' : d === 'hard' ? '어려움' : d === 'nightmare' ? '악몽' : '보통'}`)
+  }
+
+  toggleCamera(): CameraMode {
+    this.cameraMode = this.cameraMode === 'first' ? 'third' : 'first'
+    this.events.message(this.cameraMode === 'third' ? '3인칭 카메라' : '1인칭 카메라')
+    return this.cameraMode
+  }
+
+  cycleScope(): ScopeLevel {
+    this.scopeLevel = ((this.scopeLevel + 1) % 4) as ScopeLevel
+    const labels = ['스코프 끔', '2배 스코프', '4배 스코프', '8배 스코프']
+    this.events.message(labels[this.scopeLevel])
+    return this.scopeLevel
+  }
+
+  toggleMap(): boolean {
+    this.mapOpen = !this.mapOpen
+    return this.mapOpen
+  }
+
+  /** Map snapshot for the M-key full map UI (landmarks + zone + player + remotes). */
+  mapSnapshot(): { size: number; landmarks: { name: string; x: number; z: number }[]; player: { x: number; z: number; yaw: number }; zone: { x: number; z: number; r: number } | null; remotes: { x: number; z: number }[]; bots: { x: number; z: number }[] } {
+    const size = this.world?.size ?? this.worldParams.size
+    return {
+      size,
+      landmarks: (this.world?.landmarks ?? []).map(l => ({ name: l.name, x: l.pos.x, z: l.pos.z })),
+      player: { x: this.player.position.x, z: this.player.position.z, yaw: this.player.yaw },
+      zone: this.zoneRadius > 0 ? { x: this.zoneCenter.x, z: this.zoneCenter.z, r: this.zoneRadius } : null,
+      remotes: [...this.remotePlayers.values()].map(r => ({ x: r.pos.x, z: r.pos.z })),
+      bots: this.bots.filter(b => b.alive).map(b => ({ x: b.pos.x, z: b.pos.z })),
+    }
+  }
+
+  /** Apply a freshly generated AI skin: player colour + vehicle paint. */
+  applySkin(color: string): void {
+    this.loadout = { ...this.loadout, color }
+    this.applyLoadout()
+    for (const v of this.vehicles) v.applyPaint(color)
+    this.events.pickup('AI 스킨 적용', color)
+  }
+
+  /** Admin / lobby: current map parameters (for the /admin page). */
+  get mapParams(): MapParams {
+    return { ...this.worldParams }
+  }
+  setMapParams(p: Partial<MapParams>): void {
+    this.worldParams = { ...this.worldParams, ...p }
+  }
+  /** Admin: regenerate the warzone with new parameters (takes effect next match / immediately). */
+  regenerateMap(p?: MapParams): void {
+    this.buildWarzone(p)
+  }
+  /** Admin: spawn a vehicle near the player. */
+  adminSpawnVehicle(kind: VehicleKind): void {
+    const pp = this.player.position
+    const at = pp.clone().add(new THREE.Vector3(4, 0, 2))
+    at.y = this.world ? this.world.heightAt(at.x, at.z) : pp.y
+    this.addVehicle(kind, at, this.player.yaw)
+    this.events.message(`${VEHICLE_STATS[kind].name} 스폰 완료`, 'good')
+  }
+  /** Admin: add AI soldiers around the player. */
+  adminAddAi(n: number): void {
+    this.aiSoldiers += n
+    this.spawnAiSoldiers(n, true)
+  }
+
+  /**
+   * Start a warzone battle (AI 대전 / 멀티 대전 / 싱글 강하) with the given map + loadout.
+   * Used by the lobby and the admin page; the net layer calls this when the host starts.
+   */
+  startWarzone(opts: { mode: WarMode; map?: MapParams; weapon?: Loadout['weapon']; color?: string; aiCount?: number }): void {
+    this.warMode = opts.mode
+    if (opts.map) this.worldParams = { ...opts.map }
+    if (opts.aiCount !== undefined) this.aiSoldiers = Math.max(0, opts.aiCount)
+    if (opts.weapon) this.loadout = { ...this.loadout, weapon: opts.weapon }
+    if (opts.color) this.loadout = { ...this.loadout, color: opts.color }
+    this.applyLoadout()
+    this.start(this.warzoneBattle ? 'deathmatch' : 'onslaught')
+  }
+
+  /** Apply the selected character loadout (weapon/armor/speed/color). */
+  applyLoadout(): void {
+    const l = this.loadout
+    this.player.maxArmor = l.armor
+    this.player.armor = l.armor
+    this.player.speedScale = Math.max(0.7, Math.min(1.4, l.speed || 1))
+    if (l.weapon === 'shotgun') this.arsenal.select('shotgun')
+    else if (l.weapon === 'rocket') this.arsenal.select('rocket')
+    else this.arsenal.select('rifle')
+  }
+
+  /** Local pose snapshot for the multiplayer layer (position/yaw/pitch/falling/chute/vehicle). */
+  localPose(): { x: number; y: number; z: number; yaw: number; pitch: number; vx: number; vz: number; falling: boolean; chute: boolean; driving: boolean; vehicle: { kind: string; speed: number } | null } {
+    const p = this.player
+    return {
+      x: p.position.x,
+      y: p.position.y,
+      z: p.position.z,
+      yaw: p.yaw,
+      pitch: p.pitch,
+      vx: p.velocity.x,
+      vz: p.velocity.z,
+      falling: p.falling || this.dropPhase === 'freefall' || this.dropPhase === 'chute',
+      chute: p.parachute,
+      driving: !!this.driving,
+      vehicle: this.driving ? { kind: this.driving.kind, speed: this.driving.speed } : null,
+    }
+  }
+
+  /** Register/update a remote player's latest pose (called by the net layer on relay). */
+  setRemotePose(id: string, pose: { x: number; y: number; z: number; yaw: number; pitch: number; falling?: boolean; chute?: boolean; driving?: boolean; vehicle?: { kind: string; speed: number } | null }, meta?: { name?: string; sponsor?: string | null; color?: string; alive?: boolean }): void {
+    const prev = this.remotePlayers.get(id)
+    const entry = prev ?? {
+      name: meta?.name ?? 'PLAYER',
+      sponsor: meta?.sponsor ?? null,
+      color: meta?.color ?? '#ffd35c',
+      pos: new THREE.Vector3(pose.x, pose.y, pose.z),
+      yaw: pose.yaw,
+      pitch: pose.pitch,
+      falling: !!pose.falling,
+      chute: !!pose.chute,
+      driving: !!pose.driving,
+      vehicle: pose.vehicle?.kind ?? null,
+      vehicleSpeed: pose.vehicle?.speed ?? 0,
+      alive: meta?.alive ?? true,
+      at: performance.now(),
+    }
+    entry.pos.set(pose.x, pose.y, pose.z)
+    entry.yaw = pose.yaw
+    entry.pitch = pose.pitch
+    entry.falling = !!pose.falling
+    entry.chute = !!pose.chute
+    entry.driving = !!pose.driving
+    entry.vehicle = pose.vehicle?.kind ?? null
+    entry.vehicleSpeed = pose.vehicle?.speed ?? 0
+    if (meta?.name) entry.name = meta.name
+    if (meta?.sponsor !== undefined) entry.sponsor = meta.sponsor
+    if (meta?.color) entry.color = meta.color
+    if (meta?.alive !== undefined) entry.alive = meta.alive
+    entry.at = performance.now()
+    this.remotePlayers.set(id, entry)
+  }
+
+  /** Remove a remote player (left / kicked / match ended). */
+  removeRemotePlayer(id: string): void {
+    this.remotePlayers.delete(id)
+  }
+
+  /** Clear all remote players (match end / leave room). */
+  clearRemotePlayers(): void {
+    this.remotePlayers.clear()
+  }
+
+  /** Kill a remote player visually (server kill event). */
+  killRemotePlayer(id: string): void {
+    const e = this.remotePlayers.get(id)
+    if (e) e.alive = false
+  }
+
+  /** Respawn a remote player at a warzone spawn (server respawn event). */
+  respawnRemotePlayer(id: string, at?: THREE.Vector3): void {
+    const e = this.remotePlayers.get(id)
+    if (!e) return
+    e.alive = true
+    if (at) e.pos.copy(at)
+    else if (this.world) {
+      const w = this.world
+      const cand = w.spawns[Math.floor(Math.random() * w.spawns.length)]
+      e.pos.copy(cand)
+      if (e.pos.y < w.waterLevel + 0.5) e.pos.y = w.waterLevel + 0.5
+    }
+  }
+
+  pause(): void {
+    if (this.mode === 'playing' || this.mode === 'countdown') {
+      this.mode = 'paused'
+      this.audio.setPaused(true)
+    }
+  }
+  resume(): void {
+    if (this.mode === 'paused') this.mode = this.countdownT > 0 ? 'countdown' : 'playing'
+    this.audio.setPaused(false)
+  }
+  toTitle(): void {
+    this.audio.stopAmbience()
+    this.audio.playMusic('title', 1.5)
+    this.events.perks(null)
+    this.enterAttract()
+  }
+
+  private playerDied(info: DamageInfo): void {
+    this.player.alive = false
+    this.player.deadTime = 0
+    this.killerId = info.attacker
+    this.deathYaw = this.player.yaw
+    this.deathPitch = this.player.pitch
+    this.respawnT = CONFIG.player.respawnDelay
+    this.player.body.setNextKinematicTranslation({ x: 0, y: -80, z: 0 })
+    const killer = info.attacker === 0 ? 'YOURSELF' : this.nameOf(info.attacker)
+    this.events.died(killer, SOURCE_LABEL[info.source])
+    this.renderer.fx.damage = 1
+    // Multiplayer referee: report the death (warzone battles only; arena modes are local).
+    if (this.warzoneBattle) this.onLocalDeath?.(SOURCE_LABEL[info.source])
+    // Onslaught death is game over: cut the music and every world sound right away, then let
+    // only the death sting (and later the defeat sting) play.
+    if (this.onslaught) this.audio.silenceWorld(0.2)
+    this.audio.play('robot_death', { volume: 0.5, rate: 0.6, force: true })
+    this.slowmoT = 1.2
+    if (this.onslaught) {
+      this.events.killfeed(this.feedEntry(info.attacker, 0, info))
+      window.setTimeout(() => {
+        if (this.mode === 'playing') this.endMatch(false)
+      }, 1800)
+      return
+    }
+    this.recordKill(info.attacker, 0, info)
+  }
+
+  private botDied(bot: Bot, info: DamageInfo): void {
+    const at = bot.pos.clone().setY(bot.pos.y + 1.1 * bot.scale)
+    bot.shatter(info.from, info.splash ? 1.8 : 1)
+    bot.respawnIn = bot.wave ? 1e9 : CONFIG.bots.respawnDelay
+    const big = bot.kind === 'juggernaut' || bot.kind === 'titan'
+    if (bot.parts.human) {
+      // Soldiers drop; no detonation.
+      this.fx.humanHit(at, tmp.copy(at).sub(info.from).setY(0).normalize(), true)
+      this.audio.play('human_death', { volume: 0.9, pos: at, ref: 5, jitter: 0.08 })
+    } else {
+      this.fx.explosion(at, big ? (bot.kind === 'titan' ? 1.6 : 0.9) : 0.42, UP)
+      this.fx.sparks(at, UP, big ? 80 : 40, 12)
+      this.audio.play('robot_death', { volume: 1, pos: at, ref: 6 })
+      this.audio.play('explosion', { volume: big ? 1.2 : 0.55, pos: at, rate: big ? 0.8 : 1.3 })
+    }
+    if (info.attacker === 0) {
+      this.audio.cue(info.headshot ? 'head' : 'kill', 1)
+      this.audio.play(info.headshot ? 'headshot' : 'kill_confirm', { volume: 0.8 })
+      this.trauma = Math.min(1, this.trauma + (big ? 0.5 : 0.12))
+    }
+    if (bot.wave) {
+      this.enemyKilled(at, (bot.kind === 'breacher' ? 'scrapper' : bot.kind) as EnemyKind, info, big ? (bot.kind === 'titan' ? 1 : 2.5) : 1, bot.name)
+      if (bot === this.boss) this.bossDown(at)
+      return
+    }
+    this.recordKill(info.attacker, bot.id, info)
+  }
+
+  /** Onslaught kill: style, shards, hit-stop, killfeed. */
+  private enemyKilled(at: THREE.Vector3, kind: EnemyKind, info: DamageInfo, scale: number, name?: string): void {
+    if (!this.onslaught || this.mode !== 'playing') return
+    this.events.killfeed(this.feedEntry(info.attacker, -2, info, name ?? ENEMY_NAME[kind]))
+    this.dropShards(at, kind, info)
+    if (info.attacker !== 0) return
+    this.kills += 1
+    if (info.headshot) this.headshots += 1
+    this.hitstop = kind === 'titan' ? 0.25 : scale > 1 ? 0.09 : 0.045
+    const e = perkEffects(this.perks)
+    if (e.vampire) this.player.health = Math.min(this.player.maxHealth, this.player.health + e.vampire)
+    const evs: StyleEvent[] = kind === 'titan' ? ['boss'] : ['kill']
+    const dist = at.distanceTo(this.player.position)
+    if (info.headshot) evs.push('headshot')
+    if (this.time - this.lastKillT < 1.3) evs.push('multi')
+    if (!this.player.grounded && this.player.airTime > 0.25) evs.push('airborne')
+    if (this.player.sliding > 0) evs.push('slide')
+    if (info.source === 'grenade') evs.push('grenade')
+    else if (info.source === 'rocket' || info.source === 'barrel') evs.push('explosive')
+    if (info.source === 'shotgun' && dist < 3.2) evs.push('overkill')
+    if (dist > 30) evs.push('longshot')
+    const w = info.source
+    if (this.lastKillWeapons.length >= 2 && !this.lastKillWeapons.includes(w)) evs.push('arsenal')
+    this.lastKillWeapons = [w, ...this.lastKillWeapons].slice(0, 2)
+    this.lastKillT = this.time
+    for (const ev of evs) this.awardStyle(ev, ev === 'kill' ? scale : 1)
+  }
+
+  private awardStyle(ev: StyleEvent, scale = 1): void {
+    const g = awardStyle(this.style, ev, perkEffects(this.perks).overclock * (this.overdriveT > 0 ? 0 : 1), scale * (this.overdriveT > 0 ? 1.5 : 1))
+    const wasReady = this.style.overdrive >= 1
+    this.style = g.state
+    this.events.style({ label: g.label, points: Math.round(g.points * RANK_MULT[this.style.rank]), rank: this.style.rank, rankedUp: g.rankedUp })
+    if (g.rankedUp) this.audio.play('rank_up', { volume: 0.7, rate: 0.9 + this.style.rank * 0.05, jitter: 0 })
+    if (!wasReady && this.style.overdrive >= 1) this.events.message('OVERDRIVE READY · PRESS F', 'good')
+  }
+
+  private bossDown(at: THREE.Vector3): void {
+    this.slowmoT = 2.2
+    this.boss = null
+    this.renderer.fx.flash = 0.6
+    for (let i = 0; i < 5; i += 1) {
+      window.setTimeout(() => {
+        const p = at.clone().add(new THREE.Vector3((Math.random() - 0.5) * 5, Math.random() * 3, (Math.random() - 0.5) * 5))
+        this.fx.explosion(p, 0.9, UP)
+        this.audio.play('explosion', { volume: 1, pos: p, rate: 0.8 + Math.random() * 0.4 })
+        this.trauma = Math.min(1, this.trauma + 0.35)
+      }, 180 + i * 260)
+    }
+    // Remaining minions collapse with their master.
+    window.setTimeout(() => {
+      for (const b of this.bots) if (b.alive && b.wave) this.damage(b.id, { attacker: -1, amount: 9999, source: 'slam', from: at.clone(), splash: true })
+      for (const h of this.hornets) if (h.alive) this.damageDrone(h.id, { attacker: -1, amount: 9999, source: 'slam', from: at.clone() })
+    }, 900)
+  }
+
+  private recordKill(killer: number, victim: number, info: DamageInfo): void {
+    if (this.mode !== 'playing') {
+      if (this.mode === 'attract') this.events.killfeed(this.feedEntry(killer, victim, info))
+      return
+    }
+    const k = killer < 0 ? victim : killer
+    const res = registerKill(this.match, { killer: k, victim, headshot: info.headshot, weapon: info.source })
+    this.match = res.state
+    this.events.killfeed(this.feedEntry(killer, victim, info))
+    if (res.medals.length) {
+      this.events.medals(res.medals)
+      this.audio.cue('medal', 0.9)
+    }
+    if (this.match.phase !== 'playing') this.endMatch()
+  }
+
+  private feedEntry(killer: number, victim: number, info: DamageInfo, victimName?: string): KillFeedEntry {
+    return {
+      killer: killer < 0 && victim >= 0 ? this.nameOf(victim) : this.nameOf(killer),
+      victim: victimName ?? this.nameOf(victim),
+      weapon: SOURCE_LABEL[info.source],
+      headshot: !!info.headshot,
+      killerIsPlayer: killer === 0,
+      victimIsPlayer: victim === 0,
+      killerColor: this.colorOf(killer < 0 && victim >= 0 ? victim : killer),
+      victimColor: victimName ? '#ff7a4a' : this.colorOf(victim),
+    }
+  }
+
+  private endMatch(won?: boolean): void {
+    if (this.mode === 'ended') return
+    this.mode = 'ended'
+    this.endT = 0
+    this.slowmo = 0.25
+    this.endOverdrive(true)
+    this.events.perks(null)
+    let summary: RunSummary | undefined
+    if (this.gameMode === 'onslaught') {
+      const w = !!won
+      this.match = { ...this.match, phase: w ? 'won' : 'lost' }
+      summary = {
+        mode: 'onslaught', won: w, wave: this.wave + 1, waves: WAVES.length, score: this.style.score + (w ? 5000 : 0),
+        kills: this.kills, headshots: this.headshots, accuracy: this.shots ? this.hits / this.shots : 0,
+        bestRank: RANKS[this.style.best], time: this.runTime, unranked: tuning.unranked,
+      }
+    } else this.match = { ...this.match, score: computeScore(this.match) }
+    // Results screen: no music, no lingering gunfire/explosions/footsteps from the slow-mo world.
+    this.audio.silenceWorld(0.3)
+    const victory = this.match.phase === 'won'
+    this.audio.play(victory ? 'victory' : 'defeat', { volume: 1, jitter: 0, force: true })
+    if (victory && this.gameMode === 'onslaught') this.events.wave({ title: 'RIFT SEALED', subtitle: 'ALL WAVES CLEARED', kind: 'victory' })
+    this.input.unlockPointer()
+    window.setTimeout(() => this.events.ended(this.match, summary), victory ? 2600 : 1600)
+  }
+
+  // ─── Onslaught director ───────────────────────────────────────────────
+  private get plan() {
+    return WAVES[Math.min(this.wave, WAVES.length - 1)]
+  }
+
+  private beginWave(i: number): void {
+    this.wave = i
+    const plan = this.plan
+    if (!this.stageGate.isReady(plan.stage as StageId)) {
+      this.wavePhase = 'loading'
+      this.events.loading('INCOMING TRANSMISSION · SYNCING WAVE DATA')
+      void this.stageGate.ensure(plan.stage as StageId)
+      return
+    }
+    this.events.loading(null)
+    this.wavePhase = 'intro'
+    this.phaseT = plan.boss ? 3.4 : 2.6
+    this.spawnQueue = spawnOrder(plan)
+    this.spawnT = 1.4
+    this.events.wave({ title: plan.title, subtitle: plan.subtitle, kind: plan.boss ? 'boss' : 'intro' })
+    this.audio.play(plan.boss ? 'boss_roar' : 'wave_start', { volume: plan.boss ? 0.8 : 0.9, jitter: 0 })
+    if (plan.boss) this.audio.playMusic('boss', 2, true)
+    if (i === 1) this.events.message('FRAG GRENADES ONLINE · PRESS G', 'good')
+    if (plan.stage >= 3 && !this.arsenal.slots.rocket.owned) {
+      this.upgradeRocket()
+      this.arsenal.give('rocket')
+      this.events.pickup('RPG-X LAUNCHER · PRESS 3', '#ff4a2a')
+      this.audio.play('weapon_switch', { volume: 0.8 })
+    }
+    // Keep the next stage warm while this wave is still calm.
+    const next = WAVES[i + 1]
+    if (next) void this.stageGate.ensure(next.stage as StageId)
+  }
+
+  private aliveEnemies(): number {
+    let n = 0
+    for (const b of this.bots) if (b.alive && b.wave) n += 1
+    for (const h of this.hornets) if (h.alive) n += 1
+    return n
+  }
+
+  get enemiesLeft(): number {
+    return this.aliveEnemies() + this.pending.length + this.spawnQueue.length
+  }
+
+  private stepDirector(dt: number): void {
+    switch (this.wavePhase) {
+      case 'loading':
+        if (this.stageGate.isReady(this.plan.stage as StageId)) this.beginWave(this.wave)
+        return
+      case 'intro':
+        this.phaseT -= dt
+        if (this.phaseT <= 0) this.wavePhase = 'fight'
+        this.stepSpawns(dt, this.phaseT < 1.2)
+        return
+      case 'fight':
+        this.stepSpawns(dt, true)
+        if (!this.spawnQueue.length && !this.pending.length && this.aliveEnemies() === 0) this.waveCleared()
+        return
+      case 'clear':
+        this.phaseT -= dt
+        if (this.phaseT <= 0) {
+          if (this.wave >= WAVES.length - 1) {
+            this.endMatch(true)
+            return
+          }
+          const offer = offerPerks(this.perks)
+          if (!offer.length) {
+            this.wavePhase = 'next'
+            this.phaseT = 1.5
+            return
+          }
+          this.perkOffer = offer
+          this.wavePhase = 'perk'
+          this.events.perks(offer)
+        }
+        return
+      case 'perk':
+        if (this.input.consume('slot1')) this.choosePerk(0)
+        else if (this.input.consume('slot2')) this.choosePerk(1)
+        else if (this.input.consume('slot3')) this.choosePerk(2)
+        return
+      case 'next':
+        this.phaseT -= dt
+        if (this.phaseT <= 0) this.beginWave(this.wave + 1)
+        return
+    }
+  }
+
+  get choosingPerk(): boolean {
+    return this.wavePhase === 'perk'
+  }
+
+  choosePerk(i: number): void {
+    if (this.wavePhase !== 'perk' || !this.perkOffer?.[i]) return
+    const p = this.perkOffer[i]
+    this.perks = { ...this.perks, [p.id]: (this.perks[p.id] ?? 0) + 1 }
+    this.applyPerks()
+    if (p.id === 'plated') this.player.armor = this.player.maxArmor
+    if (p.id === 'demolitions') this.grenades = perkEffects(this.perks).grenades
+    this.events.perkChosen?.(i)
+    this.audio.play('perk_pick', { volume: 0.9, jitter: 0 })
+    this.events.pickup(p.name, '#ffc23f')
+    this.events.perks(null)
+    this.perkOffer = null
+    this.wavePhase = 'next'
+    this.phaseT = 1.6
+  }
+
+  private applyPerks(): void {
+    const e = perkEffects(this.perks)
+    const m = this.arsenal.mods
+    m.rifleDamage = e.rifleDamage
+    m.reload = e.reloadSpeed
+    m.shotgunSpread = e.shotgunSpread
+    m.shotgunDamage = e.shotgunDamage
+    this.player.maxArmor = e.maxArmor
+  }
+
+  private waveCleared(): void {
+    this.wavePhase = 'clear'
+    this.phaseT = 2.6
+    this.awardStyle('wave')
+    const final = this.wave >= WAVES.length - 1
+    this.audio.play('wave_clear', { volume: 0.9, jitter: 0 })
+    if (!final) this.events.wave({ title: `WAVE ${this.wave + 1} CLEARED`, subtitle: 'RESUPPLY · +25 HEALTH · GRENADES RESTOCKED', kind: 'clear' })
+    this.player.health = Math.min(this.player.maxHealth, this.player.health + 25)
+    this.grenades = Math.max(this.grenades, perkEffects(this.perks).grenades)
+    for (const id of ['rifle', 'shotgun', 'rocket'] as WeaponId[]) {
+      const s = this.arsenal.slots[id]
+      if (s.owned) s.reserve = Math.min(WEAPONS[id].reserveMax, s.reserve + Math.ceil(WEAPONS[id].reserveMax * 0.3))
+    }
+    for (const s of this.shards) s.life = Math.min(s.life, 3)
+    this.shardVacuum = 3
+    const next = WAVES[this.wave + 1]
+    if (next) void this.stageGate.ensure(next.stage as StageId)
+  }
+  private shardVacuum = 0
+
+  private stepSpawns(dt: number, allowed: boolean): void {
+    this.spawnT -= dt
+    const alive = this.aliveEnemies()
+    if (allowed && this.spawnQueue.length && this.spawnT <= 0 && alive + this.pending.length < MAX_ALIVE) {
+      const kind = this.spawnQueue.shift()!
+      const pos = this.waveSpawnPoint()
+      const air = kind === 'hornet'
+      if (air) pos.y += 4 + Math.random() * 2
+      const scale = kind === 'titan' ? 2.6 : kind === 'juggernaut' ? 1.6 : air ? 0.6 : 1
+      this.fx.spawnPortal(air ? pos : pos.clone(), scale)
+      this.audio.play('spawn_in', { volume: kind === 'titan' ? 1.3 : 0.8, pos, ref: 6 })
+      this.pending.push({ kind, pos, yaw: Math.atan2(pos.x - this.player.position.x, pos.z - this.player.position.z), t: kind === 'titan' ? 1.8 : 0.85 })
+      this.spawnT = kind === 'scrapper' ? 0.75 + Math.random() * 0.5 : 1.5
+    }
+    for (let i = this.pending.length - 1; i >= 0; i -= 1) {
+      const p = this.pending[i]
+      p.t -= dt
+      if (Math.random() < 0.5) this.fx.spawnPortal(p.pos, 0.001 + (p.kind === 'titan' ? 0.5 : 0.2))
+      if (p.t > 0) continue
+      this.pending.splice(i, 1)
+      if (!this.materialize(p)) this.spawnQueue.unshift(p.kind)
+    }
+  }
+
+  private materialize(p: PendingSpawn): boolean {
+    if (p.kind === 'hornet') {
+      const h = this.hornets.find(x => !x.alive && !x.falling)
+      if (!h) return false
+      h.spawn(p.pos)
+      this.fx.spawnPortal(p.pos, 0.7)
+      return true
+    }
+    const free = this.waveBots[p.kind].find(x => !x.alive && !x.parts.root.visible) ?? this.waveBots[p.kind].find(x => !x.alive)
+    if (!free) return false
+    free.spawn(p.pos, p.yaw + Math.PI)
+    this.fx.spawnPortal(p.pos, p.kind === 'titan' ? 2.8 : p.kind === 'juggernaut' ? 1.6 : 1)
+    this.fx.slamWave(p.pos, p.kind === 'titan' ? 10 : 3)
+    if (p.kind === 'titan') {
+      this.boss = free
+      this.trauma = Math.min(1, this.trauma + 0.8)
+      this.audio.play('boss_roar', { volume: 1.3, pos: p.pos, ref: 14 })
+      this.slowmoT = 1
+    }
+    return true
+  }
+
+  isBusy(): boolean {
+    if (this.mode !== 'playing' && this.mode !== 'countdown') return false
+    return this.aliveEnemies() > 5 || this.fx.particleCount > 1600 || this.rockets.length + this.projectiles.length > 6
+  }
+
+  // ─── player abilities ─────────────────────────────────────────────────
+  get grenadesUnlocked(): boolean {
+    return this.onslaught ? this.wave >= 1 && this.stageGate.isReady(2) : this.stageGate.isReady(2)
+  }
+
+  private throwGrenade(): void {
+    if (this.grenades <= 0 || this.grenadeCd > 0 || !this.grenadesUnlocked) return
+    this.grenades -= 1
+    this.grenadeCd = 0.7
+    const eye = this.player.eye(1, tmp).clone()
+    const fwd = this.player.forward(tmp2).clone()
+    const mesh = grenadeMesh()
+    const pos = eye.addScaledVector(fwd, 0.5).add(new THREE.Vector3(0, -0.12, 0))
+    mesh.position.copy(pos)
+    this.scene.add(mesh)
+    const vel = fwd.multiplyScalar(17).add(new THREE.Vector3(0, 3.6, 0)).addScaledVector(this.player.velocity, 0.5)
+    this.grenadesLive.push({ pos, vel, fuse: 1.6, mesh, spin: new THREE.Vector3(Math.random() * 12, Math.random() * 12, Math.random() * 12), bounceCd: 0 })
+    this.audio.play('grenade_throw', { volume: 0.9 })
+    this.arsenal.punch.pitch -= 0.02
+    this.arsenal.punch.roll += 0.03
+  }
+
+  private activateOverdrive(): void {
+    if (this.overdriveT > 0 || this.style.overdrive < 1) return
+    this.overdriveT = 7
+    this.style = { ...this.style, overdrive: 0 }
+    const m = this.arsenal.mods
+    m.damage = 1.5
+    m.rate = 1.3
+    m.infinite = true
+    this.audio.play('overdrive_on', { volume: 1, jitter: 0 })
+    this.events.overdrive(true)
+    this.slowmoT = 0.5
+    this.trauma = Math.min(1, this.trauma + 0.3)
+    this.renderer.fx.flash = 0.35
+    this.fx.slamWave(this.player.position.clone(), 6)
+    this.awardStyle('overdrive')
+  }
+
+  private endOverdrive(silent = false): void {
+    const m = this.arsenal.mods
+    m.damage = 1
+    m.rate = 1
+    m.infinite = false
+    if (this.overdriveT > 0 && !silent) this.events.overdrive(false)
+    this.overdriveT = 0
+    this.renderer.fx.overdrive = 0
+  }
+
+  // ─── simulation ───────────────────────────────────────────────────────
+  step(rawDt: number): void {
+    if (this.mode === 'paused') return
+    let dt = rawDt
+    if (this.mode === 'ended') {
+      this.endT += dt
+      this.slowmo = Math.min(1, this.slowmo + dt * 0.5)
+      dt *= this.slowmo
+    }
+    // Juice: hit-stop on kills, slow-mo on big moments.
+    if (this.hitstop > 0) {
+      this.hitstop -= rawDt
+      dt *= 0.12
+    } else if (this.slowmoT > 0) {
+      this.slowmoT -= rawDt
+      dt *= 0.4
+    }
+    this.time += dt
+    this.hurtT = Math.max(0, this.hurtT - dt)
+    this.grenadeCd = Math.max(0, this.grenadeCd - dt)
+    this.weakPopT = Math.max(0, this.weakPopT - dt)
+    const input = this.input
+    if (this.mode === 'countdown') {
+      this.countdownT -= dt
+      const n = Math.ceil(this.countdownT)
+      if (n !== this.lastCount && n >= 0) {
+        this.lastCount = n
+        if (n > 0) {
+          this.events.countdown(n)
+          this.audio.cue('beep')
+        }
+      }
+      if (this.countdownT <= 0) {
+        this.mode = 'playing'
+        this.events.countdown(0)
+        this.audio.play('match_start', { volume: 0.9, jitter: 0 })
+        this.audio.cue('go')
+        // During the skyfall drop the countdown only times the infiltration flight;
+        // combat (waves / AI / free play) begins on touchdown in beginCombatAfterDrop().
+        if (this.gameMode === 'onslaught' && this.dropPhase === 'none') this.beginWave(0)
+      }
+    }
+    const playing = this.mode === 'playing'
+    const controllable = playing && this.player.alive
+    if (this.mode !== 'attract') {
+      const intent = {
+        x: controllable ? input.move.x : 0,
+        y: controllable ? input.move.y : 0,
+        jump: controllable && input.consume('jump'),
+        sprint: controllable && input.held('sprint'),
+        ads: controllable && input.held('ads'),
+        slide: controllable && input.consume('slide'),
+        crouch: controllable && input.held('slide'),
+      }
+      const res = this.player.step(dt, intent)
+      if (res.jumped) this.audio.play('footstep', { volume: 0.4, rate: 1.1 })
+      if (res.landed > 3) {
+        this.audio.play('land', { volume: Math.min(1, res.landed / 12), jitter: 0.08 })
+        if (res.landed > 9) this.fx.stompDust(this.player.position, 0.5)
+      }
+      if (res.slid) {
+        this.audio.play('slide', { volume: 0.8, jitter: 0.05 })
+        this.fx.stompDust(this.player.position, 0.4)
+      }
+      if (this.player.sliding > 0 && Math.random() < 0.5) this.fx.stompDust(this.player.position, 0.2)
+      if (this.player.grounded && this.player.alive && this.player.sliding <= 0) {
+        this.footDist += this.player.speed2d * dt
+        const stride = this.player.sprinting ? 2.7 : 2.1
+        if (this.footDist > stride) {
+          this.footDist = 0
+          this.audio.play('footstep', { volume: this.player.sprinting ? 0.5 : 0.35, jitter: 0.12 })
+        }
+      }
+    }
+    if (controllable) {
+      const perk = this.wavePhase === 'perk'
+      if (!perk) {
+        if (input.consume('slot1')) this.arsenal.select('rifle')
+        if (input.consume('slot2')) this.arsenal.select('shotgun')
+        if (input.consume('slot3')) this.arsenal.select('rocket')
+      }
+      if (input.consume('nextWeapon')) this.arsenal.cycle(1)
+      if (input.consume('prevWeapon')) this.arsenal.cycle(-1)
+      if (input.consume('lastWeapon')) this.arsenal.quickSwitch()
+      if (input.consume('grenade')) this.throwGrenade()
+      if (input.consume('overdrive')) this.activateOverdrive()
+      const eye = this.player.eye(1, tmp).clone()
+      this.arsenal.step(dt, { fire: input.held('fire'), firePressed: input.consume('fire'), ads: input.held('ads'), reload: input.consume('reload') }, eye, this.player.sprinting)
+      if (this.arsenal.shotsThisStep) {
+        this.shots += this.arsenal.shotsThisStep
+        this.hits += this.arsenal.hitsThisStep
+        if (!this.onslaught) this.match = recordShot(this.match, this.arsenal.shotsThisStep, this.arsenal.hitsThisStep)
+      }
+      const s = this.arsenal.slot
+      const low = s.mag <= Math.ceil(this.arsenal.def.mag * 0.25)
+      if (low && !this.lowAmmoWarned && s.reserve > 0) this.lowAmmoWarned = true
+      if (!low) this.lowAmmoWarned = false
+    } else {
+      input.consume('fire')
+      input.consume('reload')
+      input.consume('grenade')
+      input.consume('overdrive')
+      if (this.mode === 'countdown' && this.player.alive) {
+        this.arsenal.step(dt, { fire: false, firePressed: false, ads: false, reload: false }, this.player.eye(1, tmp).clone(), false)
+      }
+    }
+    // Overdrive + style.
+    if (this.overdriveT > 0) {
+      this.overdriveT -= dt
+      this.renderer.fx.overdrive = Math.min(1, this.overdriveT * 2) * (0.85 + Math.sin(this.time * 9) * 0.15)
+      if (this.overdriveT <= 0) this.endOverdrive()
+    }
+    // Camera / scope / map toggles (B · X · M).
+    if (controllable || this.mode === 'countdown') {
+      if (input.consume('camera')) this.toggleCamera()
+      if (input.consume('scope')) this.cycleScope()
+      if (input.consume('map')) this.mapOpen = !this.mapOpen
+    } else {
+      input.consume('camera'); input.consume('scope'); input.consume('map')
+    }
+    // Warzone: skyfall drop + driving + zone + battery.
+    if (this.world) {
+      this.stepDrop(dt)
+      this.stepDriving(dt)
+      if (playing) this.stepZone(dt)
+      this.stepBattery(dt)
+      for (const v of this.vehicles) {
+        if (v === this.driving) continue
+        // Parked vehicles idle (wheels settled); AI drivers arrive with the multiplayer layer.
+        v.render()
+      }
+    }
+    if (this.onslaught && playing) {
+      this.runTime += dt
+      if (this.overdriveT <= 0) this.style = decayStyle(this.style, dt)
+      this.stepDirector(dt)
+    }
+    // Deathmatch respawn.
+    if (playing && !this.player.alive && !this.onslaught) {
+      this.respawnT -= dt
+      if (this.respawnT <= 0) {
+        if (this.world) {
+          // Warzone respawn: a safe point on the big map (never the arena spawns).
+          const w = this.world
+          const cand = w.spawns[Math.floor(Math.random() * w.spawns.length)]
+          const p = cand.clone()
+          if (p.y < w.waterLevel + 0.5) p.y = w.waterLevel + 0.5
+          this.player.spawn(p, Math.atan2(p.x, p.z))
+          this.player.falling = false
+          this.player.parachute = false
+        } else {
+          const s = this.chooseSpawn(0)
+          this.player.spawn(s.pos, s.yaw)
+        }
+        this.arsenal.reset()
+        this.renderer.fx.damage = 0
+        this.events.respawned()
+      }
+    }
+    // Robots.
+    const targets: Target[] = []
+    if (this.mode !== 'attract') targets.push({ id: 0, pos: this.player.position, vel: this.player.velocity, alive: this.player.alive && this.player.protect <= 0, isPlayer: true, h: 1 - this.player.crouch * 0.45 })
+    if (!this.onslaught) for (const b of this.dmBots) targets.push({ id: b.id, pos: b.pos, vel: b.vel, alive: b.alive, isPlayer: false })
+    const items: ItemInfo[] = this.onslaught ? [] : this.pickups.list.map(p => ({ pos: p.spot.pos, kind: p.spot.kind, available: p.available }))
+    const ctx: BrainContext = { targets, items, hotspots: this.hotspots, playerEye: this.eyePos, playerId: 0, frozen: this.mode === 'countdown' || this.mode === 'ended' }
+    const activeDm = this.mode === 'attract' ? 6 : this.onslaught ? 0 : Math.min(CONFIG.bots.count, this.dmBots.length)
+    for (let i = 0; i < this.dmBots.length; i += 1) {
+      const b = this.dmBots[i]
+      if (i >= activeDm) continue
+      if (!b.alive) {
+        b.respawnIn -= dt
+        if (b.respawnIn <= 0 && this.mode !== 'ended') {
+          const s = this.chooseSpawn(b.id)
+          b.spawn(s.pos, s.yaw)
+          this.fx.spawnPortal(s.pos, 1)
+        }
+        continue
+      }
+      b.update(dt, ctx, this.dmBots)
+      this.botFootsteps(b, dt)
+    }
+    if (this.onslaught) {
+      const wave = this.bots.filter(b => b.wave)
+      for (const b of wave) {
+        if (!b.alive) continue
+        b.update(dt, ctx, wave)
+        if (b.kind === 'scrapper') this.botFootsteps(b, dt)
+      }
+      const pt = { pos: this.player.position, vel: this.player.velocity, alive: this.player.alive }
+      for (const h of this.hornets) if (h.alive || h.falling) h.update(dt, pt, ctx.frozen)
+    }
+    this.stepRockets(dt)
+    this.stepProjectiles(dt)
+    this.stepGrenades(dt)
+    this.stepShards(dt)
+    this.props.update(dt, this, pos => {
+      if (this.player.alive && this.player.position.distanceTo(pos) < 1.4) return true
+      return this.bots.some(b => b.alive && b.pos.distanceTo(pos) < 1.4 * b.scale)
+    })
+    this.pickups.update(dt, this.time)
+    this.collectPickups()
+    if (playing && !this.onslaught) {
+      this.match = tick(this.match, dt)
+      if (this.match.phase !== 'playing') this.endMatch()
+    }
+    this.physics.step(dt)
+  }
+
+  private botFootsteps(b: Bot, dt: number): void {
+    if (this.mode === 'attract') return
+    const d = b.pos.distanceTo(this.player.position)
+    if (d > 20) return
+    const acc = (this.botFoot.get(b.id) ?? 0) + Math.hypot(b.vel.x, b.vel.z) * dt
+    if (acc > 1.9) {
+      this.audio.play(b.parts.human ? 'footstep' : 'robot_step', { volume: b.parts.human ? 0.4 : 0.55, pos: b.pos.clone().setY(b.pos.y + 0.1), jitter: 0.1, ref: 3 })
+      this.botFoot.set(b.id, 0)
+    } else this.botFoot.set(b.id, acc)
+  }
+
+  // ─── rift shards ──────────────────────────────────────────────────────
+  private dropShards(at: THREE.Vector3, kind: EnemyKind, info: DamageInfo): void {
+    const base = { scrapper: 3, hornet: 2, juggernaut: 8, titan: 26 }[kind]
+    const missing = 1 - this.player.health / this.player.maxHealth
+    const lowAmmo = this.arsenal.slot.reserve < this.arsenal.def.mag
+    let n = base
+    // Doom-style: a point-blank shotgun kill ("overkill") showers health.
+    const glory = info.attacker === 0 && info.source === 'shotgun' && at.distanceTo(this.player.position) < 3.2
+    if (glory) n += 3
+    for (let i = 0; i < n; i += 1) {
+      const r = Math.random()
+      const hW = 0.25 + missing * 0.8 + (glory ? 0.5 : 0)
+      const aW = 0.3
+      const mW = lowAmmo ? 0.6 : 0.3
+      const k: ShardKind = r * (hW + aW + mW) < hW ? 'health' : r * (hW + aW + mW) < hW + aW ? 'armor' : 'ammo'
+      const a = Math.random() * Math.PI * 2
+      this.shards.push({ kind: k, pos: at.clone(), vel: new THREE.Vector3(Math.cos(a) * (1.5 + Math.random() * 2.5), 4 + Math.random() * 3, Math.sin(a) * (1.5 + Math.random() * 2.5)), life: 14, phase: Math.random() * 6, grounded: false })
+    }
+    if (this.shards.length > 80) this.shards.splice(0, this.shards.length - 80)
+  }
+
+  private stepShards(dt: number): void {
+    const e = perkEffects(this.perks)
+    this.shardVacuum = Math.max(0, this.shardVacuum - dt)
+    const chest = tmp3.copy(this.player.position).setY(this.player.position.y + 0.9)
+    const magnet = 3.4 * e.magnet
+    for (let i = this.shards.length - 1; i >= 0; i -= 1) {
+      const s = this.shards[i]
+      s.life -= dt
+      s.phase += dt
+      if (s.life <= 0) {
+        this.shards.splice(i, 1)
+        continue
+      }
+      const d = s.pos.distanceTo(chest)
+      const pull = this.player.alive && (d < magnet || this.shardVacuum > 0) && s.phase > 0.45
+      if (pull) {
+        const dir = tmp.subVectors(chest, s.pos).normalize()
+        const sp = Math.max(s.vel.length(), 6) + dt * 40
+        s.vel.lerp(dir.multiplyScalar(sp), Math.min(1, dt * 10))
+        s.grounded = false
+      } else if (!s.grounded) {
+        s.vel.y -= 16 * dt
+        s.vel.multiplyScalar(Math.exp(-0.6 * dt))
+      }
+      s.pos.addScaledVector(s.vel, dt)
+      const g = this.arena.groundAt(s.pos.x, s.pos.z, s.pos.y + 0.5) + 0.25
+      if (!pull && s.pos.y < g) {
+        s.pos.y = g
+        if (Math.abs(s.vel.y) > 1.2) s.vel.y = -s.vel.y * 0.35
+        else {
+          s.vel.set(0, 0, 0)
+          s.grounded = true
+        }
+        s.vel.x *= 0.6
+        s.vel.z *= 0.6
+      }
+      if (this.player.alive && this.mode === 'playing' && d < 0.9) {
+        if (this.collectShard(s.kind, e.shardValue)) this.shards.splice(i, 1)
+      }
+    }
+  }
+
+  private collectShard(kind: ShardKind, value: number): boolean {
+    const p = this.player
+    if (kind === 'health') {
+      if (p.health >= p.maxHealth) return false
+      p.health = Math.min(p.maxHealth, p.health + 5 * value)
+    } else if (kind === 'armor') {
+      if (p.armor >= p.maxArmor) return false
+      p.armor = Math.min(p.maxArmor, p.armor + 5 * value)
+    } else {
+      let useful = false
+      for (const id of ['rifle', 'shotgun', 'rocket'] as WeaponId[]) {
+        const s = this.arsenal.slots[id]
+        const d = WEAPONS[id]
+        if (!s.owned || s.reserve >= d.reserveMax) continue
+        useful = true
+        s.reserve = Math.min(d.reserveMax, s.reserve + Math.max(1, Math.round(d.mag * 0.25 * value)))
+      }
+      if (!useful) return false
+    }
+    const c = SHARD_COLOR[kind]
+    this.fx.shardBurst(tmp.copy(p.position).setY(p.position.y + 1), [c[0], c[1], c[2], 1])
+    this.audio.play('shard_pickup', { volume: 0.55, rate: kind === 'health' ? 1 : kind === 'armor' ? 1.12 : 0.9, jitter: 0.05 })
+    this.events.shard(kind)
+    return true
+  }
+
+  // ─── grenades & projectiles ───────────────────────────────────────────
+  private stepGrenades(dt: number): void {
+    const blast = perkEffects(this.perks).blast
+    for (let i = this.grenadesLive.length - 1; i >= 0; i -= 1) {
+      const g = this.grenadesLive[i]
+      g.fuse -= dt
+      g.bounceCd = Math.max(0, g.bounceCd - dt)
+      g.vel.y -= 20 * dt
+      const sp = g.vel.length()
+      const dir = tmp.copy(g.vel).divideScalar(sp || 1)
+      const hit = sp > 0.01 ? this.raycast(g.pos, dir, sp * dt + 0.06, this.player.collider.handle) : null
+      if (hit && (hit.tag?.kind === 'bot' || hit.tag?.kind === 'drone') && g.fuse < 1.45) g.fuse = 0
+      else if (hit) {
+        g.pos.copy(hit.point).addScaledVector(hit.normal, 0.06)
+        const vn = hit.normal.clone().multiplyScalar(g.vel.dot(hit.normal))
+        g.vel.sub(vn.multiplyScalar(1.45)).multiplyScalar(0.62)
+        if (sp > 2.5 && g.bounceCd <= 0) {
+          this.audio.play('grenade_bounce', { volume: Math.min(1, sp / 10), pos: g.pos, jitter: 0.1 })
+          g.bounceCd = 0.08
+        }
+        g.spin.multiplyScalar(0.6)
+      } else g.pos.addScaledVector(g.vel, dt)
+      // Proximity fuse against Hounds.
+      for (const h of this.hornets) if (h.alive && h.pos.distanceTo(g.pos) < 1.3) g.fuse = 0
+      g.mesh.position.copy(g.pos)
+      g.mesh.rotation.x += g.spin.x * dt
+      g.mesh.rotation.z += g.spin.z * dt
+      const blink = Math.sin(this.time * (g.fuse < 0.6 ? 40 : 16)) > 0
+      const led = g.mesh.getObjectByName('led')
+      if (led) led.visible = blink
+      if (blink) this.fx.add.emit({ pos: g.pos.clone(), life: 0.05, size: 0.18, color: [4, 0.4, 0.2, 1], frame: 213 })
+      if (g.fuse <= 0) {
+        this.explode(g.pos.clone(), 5.2 * blast, 125, 0, 'grenade', UP)
+        this.scene.remove(g.mesh)
+        this.grenadesLive.splice(i, 1)
+      }
+    }
+  }
+
+  private stepProjectiles(dt: number): void {
+    let nearest: Projectile | undefined
+    let nd = Infinity
+    const chest = tmp3.copy(this.player.position).setY(this.player.position.y + 1.1)
+    for (let i = this.projectiles.length - 1; i >= 0; i -= 1) {
+      const p = this.projectiles[i]
+      const def = PROJ[p.kind]
+      p.life -= dt
+      const sp = p.vel.length()
+      const dir = tmp.copy(p.vel).divideScalar(sp)
+      const hit = this.raycast(p.pos, dir, sp * dt + 0.05, undefined, true)
+      const next = tmp2.copy(p.pos).addScaledVector(p.vel, dt)
+      const hitPlayer = this.player.alive && this.mode === 'playing' && next.distanceTo(chest) < 0.75 + def.size
+      if (hit || hitPlayer || p.life <= 0) {
+        const at = hitPlayer ? next.clone() : hit ? hit.point.clone() : p.pos.clone()
+        const n = hit ? hit.normal : dir.clone().negate()
+        if (p.kind === 'cannon') this.explode(at, def.radius, def.damage, p.owner, 'cannon', n.y > 0.6 ? n : undefined)
+        else {
+          if (hitPlayer) this.damage(0, { attacker: p.owner, amount: def.damage, source: 'plasma', from: p.pos.clone(), point: at })
+          this.fx.energyBurst(at, n, def.color, 0.7)
+          this.audio.play('impact_metal', { volume: 0.4, pos: at, rate: 1.4, jitter: 0.1 })
+        }
+        this.projectiles.splice(i, 1)
+        continue
+      }
+      p.pos.copy(next)
+      this.fx.bolt(p.pos, p.vel, def.color, def.size)
+      const d = p.pos.distanceTo(chest)
+      if (d < nd) {
+        nd = d
+        nearest = p
+      }
+    }
+    if (nearest) {
+      this.projLight.position.copy(nearest.pos)
+      this.projLight.color.setRGB(nearest.kind === 'plasma' ? 0.36 : 1, nearest.kind === 'plasma' ? 0.78 : 0.55, nearest.kind === 'plasma' ? 1 : 0.2)
+      this.projLight.intensity = 10
+    } else this.projLight.intensity = 0
+  }
+
+  private collectPickups(): void {
+    for (const p of this.pickups.list) {
+      if (!p.available) continue
+      if (p.spot.kind === 'rocket' && this.onslaught && !this.arsenal.slots.rocket.owned) continue
+      const at = p.spot.pos
+      if (this.mode === 'playing' && this.player.alive) {
+        const pp = this.player.position
+        if (Math.hypot(pp.x - at.x, pp.z - at.z) < 1.3 && Math.abs(pp.y - at.y) < 1.6) {
+          let used = false
+          let label = ''
+          let color = '#fff'
+          if (p.spot.kind === 'health' && this.player.health < this.player.maxHealth) {
+            this.player.health = Math.min(this.player.maxHealth, this.player.health + 50)
+            used = true
+            label = '+50 HEALTH'
+            color = '#4dff7a'
+            this.audio.play('pickup_health', { volume: 0.9 })
+          } else if (p.spot.kind === 'armor' && this.player.armor < this.player.maxArmor) {
+            this.player.armor = Math.min(this.player.maxArmor, this.player.armor + 60)
+            used = true
+            label = '+60 ARMOR'
+            color = '#3fb8ff'
+            this.audio.play('pickup_armor', { volume: 0.9 })
+          } else if (p.spot.kind === 'ammo' && this.arsenal.refill()) {
+            used = true
+            label = 'AMMO'
+            color = '#ffc23f'
+            this.audio.play('pickup_ammo', { volume: 0.9 })
+          } else if (p.spot.kind === 'rocket' && this.stageGate.isReady(3)) {
+            this.upgradeRocket()
+            const had = this.arsenal.slots.rocket.owned
+            this.arsenal.give('rocket')
+            used = true
+            label = had ? '+ROCKETS' : 'RPG-X LAUNCHER'
+            color = '#ff4a2a'
+            this.audio.play('pickup_ammo', { volume: 0.9, rate: 0.85 })
+            this.audio.play('weapon_switch', { volume: 0.7 })
+          }
+          if (used) {
+            this.pickups.take(p)
+            this.events.pickup(label, color)
+            const c = new THREE.Color(color)
+            this.fx.shardBurst(at.clone().setY(at.y + 0.8), [c.r * 3, c.g * 3, c.b * 3, 1])
+            continue
+          }
+        }
+      }
+      if (this.onslaught) continue
+      for (const b of this.dmBots) {
+        if (!b.alive) continue
+        if (Math.hypot(b.pos.x - at.x, b.pos.z - at.z) > 1.3 || Math.abs(b.pos.y - at.y) > 1.6) continue
+        let used = false
+        if (p.spot.kind === 'health' && b.health < b.maxHealth) {
+          b.health = Math.min(b.maxHealth, b.health + 50)
+          used = true
+        } else if (p.spot.kind === 'armor' && b.armor < 100) {
+          b.armor = Math.min(100, b.armor + 60)
+          used = true
+        } else if (p.spot.kind === 'rocket' && this.stageGate.isReady(3)) {
+          b.rockets = 3
+          used = true
+        }
+        if (used) {
+          this.pickups.take(p)
+          this.audio.play(p.spot.kind === 'health' ? 'pickup_health' : p.spot.kind === 'armor' ? 'pickup_armor' : 'pickup_ammo', { volume: 0.6, pos: at })
+          break
+        }
+      }
+    }
+  }
+
+  private stepRockets(dt: number): void {
+    let brightest: Rocket | undefined
+    for (let i = this.rockets.length - 1; i >= 0; i -= 1) {
+      const r = this.rockets[i]
+      r.life -= dt
+      const speed = r.vel.length()
+      const dir = tmp.copy(r.vel).divideScalar(speed)
+      const stepLen = speed * dt
+      const hit = this.raycast(r.pos, dir, stepLen + 0.1, r.exclude)
+      let boom: THREE.Vector3 | null = null
+      let normal: THREE.Vector3 | undefined
+      const friendlyTag = hit && this.onslaught && r.owner !== 0 && (hit.tag?.kind === 'bot' || hit.tag?.kind === 'drone')
+      if (hit && !friendlyTag) {
+        boom = hit.point.clone().addScaledVector(dir, -0.15)
+        normal = hit.normal
+      } else if (r.life <= 0) boom = r.pos.clone()
+      else {
+        const next = r.pos.clone().addScaledVector(dir, stepLen)
+        if (r.owner === 0 || !this.onslaught) {
+          for (const b of this.bots) {
+            if (b.alive && b.id !== r.owner && tmp2.copy(b.pos).setY(b.pos.y + b.scale).distanceTo(next) < 0.9 * b.scale) boom = next
+          }
+          for (const h of this.hornets) if (h.alive && r.owner === 0 && h.pos.distanceTo(next) < 1.1) boom = next
+        }
+        if (!boom && this.player.alive && r.owner !== 0 && this.mode === 'playing' && tmp2.copy(this.player.position).setY(this.player.position.y + 1).distanceTo(next) < 0.9) boom = next
+        r.pos.copy(next)
+      }
+      if (boom) {
+        const hitTag = hit?.tag
+        if (!friendlyTag && (hitTag?.kind === 'bot' || hitTag?.kind === 'player')) {
+          this.damage(hitTag.kind === 'bot' ? hitTag.id : 0, { attacker: r.owner, amount: 35, source: 'rocket', from: r.pos.clone(), point: boom.clone() })
+        }
+        this.explode(boom, WEAPONS.rocket.splashRadius ?? 6.5, WEAPONS.rocket.damage, r.owner, 'rocket', normal && normal.y > 0.6 ? normal : undefined)
+        r.loop?.stop()
+        this.scene.remove(r.mesh)
+        this.rockets.splice(i, 1)
+        continue
+      }
+      r.mesh.position.copy(r.pos)
+      r.loop?.set(r.pos)
+      r.trail += dt
+      while (r.trail > 1 / 90) {
+        r.trail -= 1 / 90
+        this.fx.smokeTrail(r.pos.clone().addScaledVector(dir, -0.3), r.vel)
+      }
+      if (!brightest || r.life > brightest.life) brightest = r
+    }
+    if (brightest) {
+      this.rocketLight.position.copy(brightest.pos)
+      this.rocketLight.intensity = 14 + Math.random() * 4
+    } else this.rocketLight.intensity = 0
+  }
+
+  // ─── presentation ─────────────────────────────────────────────────────
+  render(alpha: number, frameDt: number): void {
+    const cam = this.camera
+    const look = this.mode === 'playing' || this.mode === 'countdown' ? this.input.takeLook() : (this.input.takeLook(), { x: 0, y: 0 })
+    if (this.player.alive && (this.mode === 'playing' || this.mode === 'countdown')) {
+      const adsK = 1 - this.arsenal.ads * 0.35
+      this.player.yaw -= look.x * adsK
+      this.player.pitch = THREE.MathUtils.clamp(this.player.pitch - look.y * adsK, -1.5, 1.5)
+    }
+    this.lastLook = look
+    let dt = this.mode === 'paused' ? 0 : frameDt * (this.mode === 'ended' ? this.slowmo : 1)
+    if (this.hitstop > 0) dt *= 0.12
+    else if (this.slowmoT > 0) dt *= 0.4
+    this.trauma = Math.max(0, this.trauma - frameDt * 1.5)
+    const shakeK = CONFIG.camera.shake * (this.reducedMotion ? 0.3 : 1)
+    const sh = this.trauma * this.trauma * shakeK
+    const t = this.time * 22
+    const shake = { x: (Math.sin(t * 1.3) + Math.sin(t * 2.9) * 0.5) * 0.035 * sh, y: (Math.sin(t * 1.7 + 1) + Math.sin(t * 3.3) * 0.5) * 0.035 * sh, r: Math.sin(t * 1.1 + 2) * 0.03 * sh }
+    for (const b of this.bots) if (b.alive || b.parts.root.visible) b.render(alpha)
+    if (!this.body && this.staged.player) {
+      this.body = new PlayerBody(this.staged.player, this.staged.vm)
+      this.scene.add(this.body.parts.root)
+    }
+    if (this.body) {
+      const on = this.player.alive && (this.mode === 'playing' || this.mode === 'countdown' || this.mode === 'paused')
+      this.bodyFeet.lerpVectors(this.player.prevPosition, this.player.position, alpha)
+      ;(this.body as unknown as { wantThird?: boolean }).wantThird = this.cameraMode === 'third' && !this.driving
+      this.body.update(dt, on, this.bodyFeet, this.player.yaw, this.player.pitch, this.player.velocity, this.player.crouch)
+    }
+    for (const h of this.hornets) if (h.alive || h.falling || h.root.visible) h.render(alpha, dt)
+    if (this.world) {
+      for (const v of this.vehicles) v.render()
+      this.world.update(this.time)
+    }
+    if (this.mode === 'attract') {
+      this.attractT += frameDt
+      const a = this.attractT * 0.05
+      const R = 30
+      cam.position.set(Math.cos(a) * R, 9 + Math.sin(this.attractT * 0.13) * 2.5, Math.sin(a) * R)
+      cam.up.set(0, 1, 0)
+      cam.lookAt(0, 1.5, 0)
+      this.fov(62)
+    } else if (this.driving && this.player.alive) {
+      // Chase camera behind the vehicle; mouse still looks around from the driver's seat.
+      const v = this.driving
+      const back = new THREE.Vector3(0, 0, 1).applyEuler(new THREE.Euler(0, v.yaw, 0))
+      const desired = v.pos.clone().addScaledVector(back, 7.5).add(new THREE.Vector3(0, 3.1, 0))
+      const gy = this.world ? this.world.heightAt(desired.x, desired.z) + 1.4 : desired.y
+      desired.y = Math.max(desired.y, gy)
+      cam.position.lerp(desired, Math.min(1, frameDt * 6))
+      cam.up.set(0, 1, 0)
+      cam.lookAt(v.pos.clone().add(new THREE.Vector3(0, 1.6, 0)))
+      this.fov(this.fovSetting, 1 + Math.abs(v.speed) * 0.004)
+    } else if (this.player.alive) {
+      const eye = this.player.eye(alpha, this.eyePos)
+      const speed = this.player.grounded ? this.player.speed2d : 0
+      const bobK = CONFIG.camera.bob * (this.reducedMotion ? 0.3 : 1) * (1 - this.arsenal.ads * 0.8) * (this.player.sliding > 0 ? 0.2 : 1)
+      eye.y += Math.sin(this.time * (5 + speed * 1.1) * 2) * 0.012 * Math.min(1.4, speed / 6) * bobK
+      const strafe = this.mode === 'playing' ? this.input.move.x : 0
+      this.strafeTilt += (-strafe * 0.018 - this.strafeTilt) * Math.min(1, frameDt * 8)
+      this.slideTilt += ((this.player.sliding > 0 ? 0.075 : 0) - this.slideTilt) * Math.min(1, frameDt * 10)
+      const P = this.arsenal.punch
+      const scoped = this.scopeLevel > 0 && this.arsenal.ads > 0.35 && this.cameraMode === 'first' && !this.driving
+      if (this.cameraMode === 'third' && !this.driving && !scoped) {
+        // 3인칭: shoulder camera behind the soldier (body shadow mesh becomes visible).
+        const back = this.camTmp.set(Math.sin(this.player.yaw) * Math.cos(this.player.pitch), -Math.sin(this.player.pitch), Math.cos(this.player.yaw) * Math.cos(this.player.pitch))
+        const dist = 4.6
+        const desired = this.camTmp2.copy(eye).addScaledVector(back, dist).add(new THREE.Vector3(0.55, 0.35, 0))
+        const gy = this.world ? this.world.heightAt(desired.x, desired.z) + 0.5 : eye.y - 1.2
+        desired.y = Math.max(desired.y, gy)
+        // Wall collision: pull in if the ray hits world geometry.
+        const hit = this.raycast(eye, back, dist, this.player.collider.handle, true)
+        if (hit && hit.distance < dist) desired.copy(eye).addScaledVector(back, Math.max(0.7, hit.distance - 0.25)).add(new THREE.Vector3(0.35, 0.2, 0))
+        cam.position.lerp(desired, Math.min(1, frameDt * 14))
+        cam.up.set(0, 1, 0)
+        const lookTarget = eye.clone().addScaledVector(this.player.forward(new THREE.Vector3()), 8)
+        cam.lookAt(lookTarget)
+        cam.rotation.z += this.strafeTilt + this.slideTilt + P.roll + shake.r
+        this.fov(this.fovSetting, this.arsenal.fovScale())
+      } else {
+        cam.position.copy(eye)
+        cam.rotation.set(this.player.pitch + P.pitch + shake.y, this.player.yaw + P.yaw + shake.x, this.strafeTilt + this.slideTilt + P.roll + shake.r, 'YXZ')
+        const moveK = this.player.sliding > 0 ? 1.1 : this.player.sprinting ? 1.06 : 1
+        let fovK = this.arsenal.fovScale() * moveK * (this.overdriveT > 0 ? 1.04 : 1)
+        if (scoped) {
+          const zoom = [1, 2, 4, 8][this.scopeLevel]
+          const target = (this.fovSetting / zoom) / this.fovSetting
+          fovK = fovK + (target - fovK) * Math.min(1, this.arsenal.ads * 1.4)
+        }
+        this.fov(this.fovSetting, fovK)
+      }
+      this.arsenal.animate(dt, this.lastLook, this.reducedMotion)
+      // Hide the viewmodel while scoped / in third person for a clean sight picture.
+      this.arsenal.holder.visible = this.player.alive && !scoped && this.cameraMode === 'first'
+    } else {
+      const d = Math.min(1, this.player.deadTime / 0.8)
+      const base = tmp.copy(this.player.position)
+      cam.position.set(base.x, base.y + 1.62 - d * 1.25, base.z)
+      let yaw = this.deathYaw
+      let pitch = this.deathPitch * (1 - d)
+      const k = this.killerId > 0 ? this.botById.get(this.killerId) : undefined
+      if (k && k.alive) {
+        const dx = k.pos.x - base.x
+        const dz = k.pos.z - base.z
+        const want = Math.atan2(-dx, -dz)
+        let dy = want - this.deathYaw
+        dy = Math.atan2(Math.sin(dy), Math.cos(dy))
+        yaw = this.deathYaw + dy * d
+        pitch = THREE.MathUtils.lerp(this.deathPitch, Math.atan2(k.pos.y + 1.3 * k.scale - cam.position.y, Math.hypot(dx, dz)), d)
+      }
+      cam.rotation.set(pitch, yaw, d * 0.45, 'YXZ')
+      this.fov(this.fovSetting, 0.9)
+      this.arsenal.holder.visible = false
+    }
+    cam.updateMatrixWorld()
+    const fwd = cam.getWorldDirection(tmp2)
+    this.audio.setListener(cam.position, fwd)
+    const lowH = this.player.alive && this.mode === 'playing' ? Math.max(0, 1 - this.player.health / 35) : 0
+    this.renderer.fx.lowHealth += (lowH - this.renderer.fx.lowHealth) * Math.min(1, frameDt * 4)
+    if (lowH > 0 && this.mode === 'playing') {
+      this.heartbeatT -= frameDt
+      if (this.heartbeatT <= 0) {
+        this.audio.cue('heartbeat', 0.8 + lowH * 0.6)
+        this.heartbeatT = 1.05 - lowH * 0.35
+      }
+    }
+    // Music ducks a little between waves.
+    if (this.onslaught) this.audio.setMusicCalm(this.wavePhase === 'fight' || this.wavePhase === 'intro' ? 0 : 0.5)
+    this.renderer.fx.damage = Math.max(0, this.renderer.fx.damage - frameDt * 1.6)
+    this.renderer.fx.flash = Math.max(0, this.renderer.fx.flash - frameDt * 2.5)
+    this.renderShards(dt)
+    this.fx.update(dt)
+    this.arena.update(this.time)
+    for (const f of this.arena.fires) this.fx.fire(f.pos, dt, 1)
+    this.renderer.render(this.scene, cam, this.time)
+    this.input.endFrame()
+  }
+
+  private readonly shardM = new THREE.Matrix4()
+  private readonly shardQ = new THREE.Quaternion()
+  private readonly shardE = new THREE.Euler()
+  private readonly shardS = new THREE.Vector3()
+  private renderShards(dt: number): void {
+    const mesh = this.shardMesh
+    const col = mesh.instanceColor!.array as Float32Array
+    let n = 0
+    for (const s of this.shards) {
+      if (n >= 80) break
+      const bob = s.grounded ? Math.sin(s.phase * 3) * 0.06 + 0.12 : 0
+      const fade = s.life < 2 ? (Math.sin(s.life * 18) > 0 ? 1 : 0.25) : 1
+      this.shardE.set(0.3, s.phase * 2.4, 0.2)
+      this.shardQ.setFromEuler(this.shardE)
+      const sc = fade * (s.phase < 0.2 ? s.phase / 0.2 : 1)
+      this.shardS.setScalar(Math.max(0.01, sc))
+      this.shardM.compose(tmp.copy(s.pos).setY(s.pos.y + bob), this.shardQ, this.shardS)
+      mesh.setMatrixAt(n, this.shardM)
+      const c = SHARD_COLOR[s.kind]
+      col[n * 3] = c[0]
+      col[n * 3 + 1] = c[1]
+      col[n * 3 + 2] = c[2]
+      if (dt > 0 && Math.random() < 0.5) this.fx.add.emit({ pos: tmp.clone(), life: 0.08, size: 0.5, color: [c[0] * 0.25, c[1] * 0.25, c[2] * 0.25, 1], frame: 213 })
+      n += 1
+    }
+    mesh.count = n
+    mesh.instanceMatrix.needsUpdate = true
+    mesh.instanceColor!.needsUpdate = true
+  }
+
+  private fov(horizontalDeg: number, scale = 1): void {
+    const cam = this.camera
+    const v = 2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(horizontalDeg) / 2) / (16 / 9))
+    const target = THREE.MathUtils.radToDeg(v) * scale
+    if (Math.abs(cam.fov - target) > 0.01) {
+      cam.fov += (target - cam.fov) * 0.35
+      cam.updateProjectionMatrix()
+    }
+  }
+
+  hud(): HudState {
+    const a = this.arsenal
+    const s = a.slot
+    const top = leader(this.match)
+    const me = this.match.combatants[0]
+    const boss = this.boss && this.boss.alive ? { name: 'THE WARDEN', health: this.boss.health / this.boss.maxHealth, phase: this.boss.phase } : null
+    return {
+      health: Math.ceil(this.player.health),
+      maxHealth: this.player.maxHealth,
+      armor: Math.ceil(this.player.armor),
+      maxArmor: this.player.maxArmor,
+      armorRegen: this.player.regenerating,
+      armorWait: Math.min(1, this.player.sinceHit / CONFIG.player.armorRegenDelay),
+      weapon: a.current,
+      weaponName: a.def.name,
+      mag: s.mag,
+      magSize: a.def.mag,
+      reserve: s.reserve,
+      owned: { rifle: a.slots.rifle.owned, shotgun: a.slots.shotgun.owned, rocket: a.slots.rocket.owned },
+      spread: a.spread,
+      ads: a.ads,
+      reloading: a.reloading > 0 ? 1 - a.reloading / a.reloadTotal : 0,
+      timeLeft: this.onslaught ? this.runTime : this.match.timeLeft,
+      kills: this.onslaught ? this.kills : me.kills,
+      fragLimit: this.match.fragLimit,
+      leaderName: top.name,
+      leaderKills: top.kills,
+      place: placement(this.match),
+      alive: this.player.alive,
+      respawnIn: Math.max(0, this.respawnT),
+      streak: me.streak,
+      sprinting: this.player.sprinting,
+      lowAmmo: s.mag <= Math.ceil(a.def.mag * 0.25),
+      protect: this.player.protect,
+      gameMode: this.gameMode,
+      wave: this.wave + 1,
+      waves: WAVES.length,
+      enemiesLeft: this.onslaught ? (this.wavePhase === 'fight' || this.wavePhase === 'intro' ? this.enemiesLeft : 0) : 0,
+      rank: this.style.rank,
+      rankName: RANKS[this.style.rank],
+      rankFill: this.style.fill / 100,
+      mult: RANK_MULT[this.style.rank],
+      score: this.style.score,
+      overdrive: this.style.overdrive,
+      overdriveActive: this.overdriveT > 0 ? this.overdriveT / 7 : 0,
+      grenades: this.grenades,
+      grenadesUnlocked: this.grenadesUnlocked,
+      boss,
+      sliding: this.player.sliding > 0,
+      runTime: this.runTime,
+      cameraMode: this.cameraMode,
+      scope: this.scopeLevel,
+      mapOpen: this.mapOpen,
+      zone: { active: this.zoneRadius > 0, radius: Math.round(this.zoneRadius), maxRadius: Math.round(this.zoneMaxRadius), outside: this.zoneOutside, dps: this.zoneDpsNow, nextIn: Math.max(0, Math.ceil(this.zoneT)) },
+      weather: this.weatherKind,
+      battery: this.battery,
+      difficulty: this.difficulty,
+    }
+  }
+
+  get waveTotal(): number {
+    return WAVES.length
+  }
+  get plannedEnemies(): number {
+    return waveSize(this.plan)
+  }
+
+  standings(): ReturnType<typeof standings> {
+    return standings(this.match)
+  }
+
+  setQuality(): void {
+    this.arena.sun.shadow.map?.dispose()
+    this.arena.sun.shadow.map = null
+    this.arena.sun.shadow.mapSize.set(this.renderer.shadowMapSize, this.renderer.shadowMapSize)
+    this.fx.density = this.renderer.particleDensity
+    this.arena.setRainDensity(this.renderer.particleDensity)
   }
 }
+
+export type { Perk }
