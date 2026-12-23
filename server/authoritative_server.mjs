@@ -31,7 +31,7 @@ const POSE_BOUND = 4000
 const ADMIN_TOKEN = process.env.ADMIN_TOKEN || 'ironrift-admin-2026'
 
 const PORT = Number(process.env.PORT || 8787)
-const HOST = process.env.HOST || '127.0.0.1'
+const HOST = process.env.HOST || '0.0.0.0'
 const STATIC_ROOT = process.env.STATIC_ROOT || ''
 const ALLOWED_ORIGINS = new Set((process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean))
 
