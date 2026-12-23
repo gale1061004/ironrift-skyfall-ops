@@ -1,6 +1,6 @@
 {
   "version": 1,
   "build": "ironrift-v1",
-  "signalingUrl": "/ws",
+  "signalingUrl": "wss://ironrift.onrender.com/ws",
   "iceTransportPolicy": "all"
 }

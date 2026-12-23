@@ -95,6 +95,10 @@ export class NetClient {
       if (r.ok) {
         const j = (await r.json()) as { signalingUrl?: string }
         if (j.signalingUrl) {
+          // The static client may be served from the Webdev domain while the authoritative
+          // server lives on Render — a relative /ws would then hit a host with no WS server
+          // and loop on "연결 끊김 — 재연결 시도 중...".
+          if (location.host.endsWith('.manus.game')) return 'wss://ironrift.onrender.com/ws'
           if (j.signalingUrl.startsWith('/')) {
             const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
             return `${proto}//${location.host}${j.signalingUrl}`

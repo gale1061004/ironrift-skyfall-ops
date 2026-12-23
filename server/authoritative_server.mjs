@@ -144,9 +144,14 @@ function checkOrigin(req) {
   const origin = req.headers.origin
   if (!origin) return true // non-browser clients (tests, health checks)
   if (ALLOWED_ORIGINS.has(origin)) return true
-  const host = req.headers.host
   try {
-    return new URL(origin).host === host
+    const o = new URL(origin)
+    if (o.host === req.headers.host) return true
+    // The static client may be served from the Webdev domain (manus.game) while this
+    // authoritative server runs on Render — cross-origin game connections must pass.
+    if (o.hostname.endsWith('.manus.game') || o.hostname.endsWith('.onrender.com')) return true
+    if (o.hostname === 'localhost' || o.hostname === '127.0.0.1') return true
+    return false
   } catch {
     return false
   }
