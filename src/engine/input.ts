@@ -4,7 +4,7 @@
  */
 export type Action =
   | 'jump' | 'sprint' | 'fire' | 'ads' | 'reload' | 'slot1' | 'slot2' | 'slot3' | 'nextWeapon' | 'prevWeapon'
-  | 'lastWeapon' | 'scoreboard' | 'pause' | 'confirm' | 'back' | 'slide' | 'grenade' | 'overdrive' | 'parachute' | 'vehicle' | 'chat' | 'map' | 'camera' | 'scope'
+  | 'lastWeapon' | 'scoreboard' | 'pause' | 'confirm' | 'back' | 'slide' | 'grenade' | 'overdrive' | 'parachute' | 'vehicle' | 'chat' | 'map' | 'camera' | 'scope' | 'voice'
 export type InputMethod = 'keyboard' | 'gamepad'
 
 const KEY_BINDINGS: Record<Action, string[]> = {
@@ -29,6 +29,7 @@ const KEY_BINDINGS: Record<Action, string[]> = {
   parachute: ['KeyF'],
   vehicle: ['KeyE'],
   chat: ['KeyT', 'Enter'],
+  voice: ['KeyN'],
   map: ['KeyM'],
   camera: ['KeyB'],
   scope: ['KeyX', 'Digit4'],

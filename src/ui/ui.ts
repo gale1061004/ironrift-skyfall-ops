@@ -46,7 +46,7 @@ const CONTROLS: [string, string][] = [
   ['F', 'Parachute — deploy while falling or you will not survive the drop'],
   ['E', 'Enter / exit vehicle'],
   ['T / Enter', 'Chat'],
-  ['M', 'Full map — landmarks, zone, players'],
+  ['M', 'Full map — landmarks, players'],
   ['B', 'Toggle 1st / 3rd person camera'],
   ['X / 4', 'Cycle scope — off / 2x / 4x / 8x (hold RMB to aim)'],
   ['V', 'Overdrive (when the ring is full)'],
@@ -306,12 +306,12 @@ export class Ui {
       <div class="announce" data-k="announce"></div>
       <div class="overlay-text" data-k="overlayText"></div>
       <div class="chat-box">
-        <div class="chat-log" data-k="chatLog"></div>
-        <input class="chat-input" data-k="chatInput" type="text" maxlength="300" placeholder="채팅 입력 (T) — Enter 전송" autocomplete="off" />
+        <div class="chat-head">채팅 <small>[T] 입력 · Enter 전송</small></div>
+        <div class="chat-log" data-k="chatLog"><div class="chat-line sys">채팅에 연결됨 — [T]를 눌러 입력하세요</div></div>
+        <input class="chat-input" data-k="chatInput" type="text" maxlength="300" placeholder="메시지 입력 후 Enter" autocomplete="off" />
       </div>
-      <button class="voice-btn" data-k="voiceBtn" type="button">🎤 음성 끔</button>
+      <button class="voice-btn" data-k="voiceBtn" type="button">🎤 음성 끔 [N]</button>
       <div class="war-hud">
-        <div class="war-zone" data-k="zoneHud"></div>
         <div class="war-weather" data-k="weatherHud"></div>
         <div class="war-batt" data-k="batteryHud"></div>
         <div class="war-cam" data-k="cameraHud"></div>
@@ -320,7 +320,7 @@ export class Ui {
       <div class="fullmap" data-k="fullmap">
         <div class="fullmap-head"><b>전장 지도</b><span data-k="fullmapInfo"></span><small>[M] 닫기</small></div>
         <canvas class="fullmap-canvas" data-k="fullmapCanvas" width="640" height="640"></canvas>
-        <div class="fullmap-legend">🔵 자기장 · ★ 랜드마크 · ▲ 나 · ● 참가자 · ◆ AI</div>
+        <div class="fullmap-legend">★ 랜드마크 · ▲ 나 · ● 참가자 · ◆ AI</div>
       </div>
       <div class="sponsor-pop" data-k="sponsorPop"><div class="sp-title"></div><div class="sp-name"></div><div class="sp-amt"></div></div>`)
     // Health/armor glyphs are CSS shapes (no icon files needed).
@@ -523,16 +523,8 @@ export class Ui {
       const [x, y] = this.center(m)
       this.sparks.burst(x, y, { count: 30, speed: 360, color: '#ffc23f' })
     }
-    // Warzone HUD: zone / weather / battery / camera / scope / map.
+    // Warzone HUD: weather / battery / camera / scope / map.
     {
-      const zh = E.zoneHud as HTMLElement | undefined
-      if (zh) {
-        if (h.zone.active) {
-          zh.style.display = 'block'
-          zh.className = `war-zone ${h.zone.outside ? 'outside' : ''}`
-          zh.textContent = h.zone.outside ? `⚠ 자기장 밖! DPS ${h.zone.dps.toFixed(1)} · 반경 ${h.zone.radius}m` : `자기장 반경 ${h.zone.radius}m · 다음 수축 ${h.zone.nextIn}초`
-        } else zh.style.display = 'none'
-      }
       const wh = E.weatherHud as HTMLElement | undefined
       if (wh) wh.textContent = `날씨: ${h.weather} · 난이도: ${h.difficulty === 'easy' ? '쉬움' : h.difficulty === 'hard' ? '어려움' : h.difficulty === 'nightmare' ? '악몽' : '보통'}`
       const bh = E.batteryHud as HTMLElement | undefined
@@ -973,7 +965,7 @@ export class Ui {
 
   setVoiceLabel(on: boolean): void {
     const b = this.E.voiceBtn as HTMLButtonElement | undefined
-    if (b) b.textContent = on ? '🎤 음성 켬' : '🎤 음성 끔'
+    if (b) { b.textContent = on ? '🎤 음성 켬 [N]' : '🎤 음성 끔 [N]'; b.classList.toggle('on', on) }
     const b2 = this.E['lobby-voiceToggle2'] as HTMLButtonElement | undefined
     if (b2) b2.textContent = on ? '음성채팅 끄기' : '음성채팅 켜기'
   }
@@ -1054,7 +1046,7 @@ export class Ui {
   }
 
   /** Draw the M-key full map from a game snapshot. */
-  drawFullMap(snap: { size: number; landmarks: { name: string; x: number; z: number }[]; player: { x: number; z: number; yaw: number }; zone: { x: number; z: number; r: number } | null; remotes: { x: number; z: number }[]; bots: { x: number; z: number }[] }): void {
+  drawFullMap(snap: { size: number; landmarks: { name: string; x: number; z: number }[]; player: { x: number; z: number; yaw: number }; remotes: { x: number; z: number }[]; bots: { x: number; z: number }[] }): void {
     const canvas = this.E.fullmapCanvas as HTMLCanvasElement | undefined
     if (!canvas) return
     const ctx = canvas.getContext('2d')
@@ -1071,15 +1063,6 @@ export class Ui {
     for (let i = 1; i < 8; i += 1) {
       ctx.beginPath(); ctx.moveTo((W / 8) * i, 0); ctx.lineTo((W / 8) * i, H); ctx.stroke()
       ctx.beginPath(); ctx.moveTo(0, (H / 8) * i); ctx.lineTo(W, (H / 8) * i); ctx.stroke()
-    }
-    // Zone circle.
-    if (snap.zone) {
-      ctx.strokeStyle = '#38bdf8'
-      ctx.fillStyle = 'rgba(56,189,248,0.10)'
-      ctx.lineWidth = 3
-      ctx.beginPath()
-      ctx.arc(px(snap.zone.x), pz(snap.zone.z), (snap.zone.r / snap.size) * W, 0, Math.PI * 2)
-      ctx.fill(); ctx.stroke()
     }
     // Landmarks.
     ctx.font = '600 11px system-ui, sans-serif'
@@ -1105,7 +1088,7 @@ export class Ui {
     ctx.beginPath(); ctx.moveTo(0, -10); ctx.lineTo(7, 8); ctx.lineTo(-7, 8); ctx.closePath(); ctx.fill()
     ctx.restore()
     const info = this.E.fullmapInfo as HTMLElement | undefined
-    if (info) info.textContent = `맵 ${snap.size}m · 자기장 ${snap.zone ? Math.round(snap.zone.r) + 'm' : '없음'}`
+    if (info) info.textContent = `맵 ${snap.size}m`
   }
 
   // ─── pause ───────────────────────────────────────────────────────────

@@ -63,6 +63,7 @@ export class NetClient {
   private pingTimer = 0
   private reconnectTimer = 0
   private closedByUser = false
+  private generation = 0
   private voiceEnabled = false
   private localStream: MediaStream | null = null
   private peers = new Map<string, RTCPeerConnection>()
@@ -132,17 +133,22 @@ export class NetClient {
 
   /** Leave any current room and join a brand-new one (server assigns the code). */
   async createRoom(): Promise<boolean> {
+    window.clearTimeout(this.reconnectTimer)
+    this.reconnectTimer = 0
     this.room = ''
     this.seatId = ''
     this.resumeToken = ''
     this.isHost = false
     this.admin = false
     this.state = null
+    this.connected = false
     return this.connect('')
   }
 
   private open(url: string, roomCode: string): boolean {
     this.closeSocketOnly()
+    this.generation += 1
+    const gen = this.generation
     let ws: WebSocket
     try {
       ws = new WebSocket(url)
@@ -152,12 +158,14 @@ export class NetClient {
     }
     this.ws = ws
     ws.onopen = () => {
+      if (gen !== this.generation) return
       this.connected = true
       this.events.onConnection?.(true)
       this.startPoseLoop()
       this.startPingLoop()
     }
     ws.onmessage = ev => {
+      if (gen !== this.generation) return
       try {
         const msg = JSON.parse(String(ev.data)) as Record<string, unknown>
         this.handle(msg)
@@ -166,6 +174,7 @@ export class NetClient {
       }
     }
     ws.onclose = ev => {
+      if (gen !== this.generation) return
       this.connected = false
       this.events.onConnection?.(false)
       this.stopLoops()
@@ -173,11 +182,13 @@ export class NetClient {
       if (!this.closedByUser && ev.code !== 4001 && ev.code !== 4003 && ev.code !== 4004 && ev.code !== 1013) {
         window.clearTimeout(this.reconnectTimer)
         this.reconnectTimer = window.setTimeout(() => {
+          if (gen !== this.generation) return
           if (!this.closedByUser) void this.connect(roomCode || this.room)
         }, 2500)
       }
     }
     ws.onerror = () => {
+      if (gen !== this.generation) return
       try {
         ws.close()
       } catch {}
@@ -186,6 +197,9 @@ export class NetClient {
   }
 
   private closeSocketOnly(): void {
+    this.generation += 1
+    window.clearTimeout(this.reconnectTimer)
+    this.reconnectTimer = 0
     if (this.ws) {
       try {
         this.ws.onclose = null

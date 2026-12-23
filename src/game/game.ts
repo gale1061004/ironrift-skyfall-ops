@@ -113,7 +113,6 @@ export type HudState = {
   cameraMode: CameraMode
   scope: ScopeLevel
   mapOpen: boolean
-  zone: { active: boolean; radius: number; maxRadius: number; outside: boolean; dps: number; nextIn: number }
   weather: string
   battery: number
   difficulty: BotDifficulty
@@ -281,23 +280,6 @@ export class Game implements CombatWorld {
   difficulty: BotDifficulty = 'normal'
   /** Battery item (night): flashlight/lamp drain, recharged by battery pickups. 0..1 */
   battery = 1
-  /** Zone (자기장) state for warzone battles. */
-  zoneRadius = 0
-  zoneMaxRadius = 0
-  zoneCenter = new THREE.Vector3()
-  private zoneT = 0
-  private zonePhase: 'wait' | 'shrink' | 'hold' = 'wait'
-  private zoneTargetRadius = 0
-  private zoneDps = 0
-  private zoneWarned = false
-  private readonly zoneWall = new THREE.Mesh(
-    new THREE.CylinderGeometry(1, 1, 220, 48, 1, true),
-    new THREE.MeshBasicMaterial({ color: new THREE.Color(0.35, 1.4, 2.2), transparent: true, opacity: 0.22, side: THREE.DoubleSide, depthWrite: false, fog: false }),
-  )
-  private readonly zoneRing = new THREE.Mesh(
-    new THREE.TorusGeometry(1, 0.004, 6, 64),
-    new THREE.MeshBasicMaterial({ color: new THREE.Color(0.4, 1.6, 2.4), transparent: true, opacity: 0.9, fog: false }),
-  )
   private weatherKind = '맑음'
   private nightK = 0
   private readonly lamp = new THREE.SpotLight('#ffe9b8', 0, 60, 0.62, 0.55, 1.2)
@@ -443,9 +425,6 @@ export class Game implements CombatWorld {
     this.fx.onShellBounce = pos => {
       if (pos.distanceToSquared(this.eyePos) < 36) this.audio.play('shell_casing', { volume: 0.35, pos, jitter: 0.2 })
     }
-    this.zoneWall.visible = false
-    this.zoneRing.visible = false
-    this.scene.add(this.zoneWall, this.zoneRing)
     this.lamp.visible = false
     this.camera.add(this.lamp)
     this.lamp.position.set(0.25, -0.15, -0.4)
@@ -977,9 +956,6 @@ export class Game implements CombatWorld {
     }
     this.vehicles.length = 0
     this.driving = null
-    this.zoneRadius = 0
-    this.zoneWall.visible = false
-    this.zoneRing.visible = false
     for (const m of this.batteryMeshes) this.scene.remove(m)
     this.batteryMeshes = []
     this.lamp.visible = false
@@ -1074,7 +1050,6 @@ export class Game implements CombatWorld {
     this.events.message('북한 영공 침투 중… 전투기 편대와 함께 비행 중', 'info')
     this.audio.play('match_start', { volume: 0.9, jitter: 0 })
     this.applyKoreanTimeWeather()
-    this.initZone()
     void this.stageGate.ensure(2)
   }
 
@@ -1270,87 +1245,7 @@ export class Game implements CombatWorld {
   }
 
 
-  // ─── Zone (자기장) / weather (한국 시간) / battery ──────────────────────
-
-  get zoneOutside(): boolean {
-    if (!this.world || this.zoneRadius <= 0) return false
-    const dx = this.player.position.x - this.zoneCenter.x
-    const dz = this.player.position.z - this.zoneCenter.z
-    return Math.hypot(dx, dz) > this.zoneRadius
-  }
-
-  /** Current zone DPS (0 when inside / inactive). */
-  get zoneDpsNow(): number {
-    return this.zoneOutside ? this.zoneDps : 0
-  }
-
-  private initZone(): void {
-    if (!this.world) return
-    const half = this.world.size / 2
-    this.zoneMaxRadius = half * 0.92
-    this.zoneRadius = this.zoneMaxRadius
-    this.zoneCenter.set(this.player.position.x * 0.3, 0, this.player.position.z * 0.3)
-    this.zoneTargetRadius = this.zoneMaxRadius * 0.55
-    this.zoneDps = 2
-    this.zonePhase = 'wait'
-    this.zoneT = 0
-    this.zoneWarned = false
-    this.zoneWall.visible = true
-    this.zoneRing.visible = true
-    this.events.message('자기장이 곧 수축합니다 — 원 안에 머무르세요!', 'warn')
-  }
-
-  private stepZone(dt: number): void {
-    if (!this.world || this.zoneRadius <= 0) return
-    this.zoneT -= dt
-    if (this.zonePhase === 'wait') {
-      if (this.zoneT <= 0) {
-        this.zonePhase = 'shrink'
-        this.zoneT = 14
-        this.events.message(`자기장 수축 시작! 반경 ${Math.round(this.zoneTargetRadius)}m로 좁아집니다`, 'warn')
-      }
-    } else if (this.zonePhase === 'shrink') {
-      const k = Math.min(1, dt / Math.max(1, this.zoneT))
-      this.zoneRadius += (this.zoneTargetRadius - this.zoneRadius) * Math.min(1, dt * 0.14 + k * 0.2)
-      if (this.zoneT <= 0 || Math.abs(this.zoneRadius - this.zoneTargetRadius) < 1) {
-        this.zoneRadius = this.zoneTargetRadius
-        this.zonePhase = 'hold'
-        this.zoneT = 10
-        this.zoneDps = Math.min(18, this.zoneDps + 2.5)
-        this.events.message(`자기장 DPS ${this.zoneDps.toFixed(1)} — 다음 수축까지 10초`, 'warn')
-      }
-    } else {
-      if (this.zoneT <= 0) {
-        // Next circle: shift centre inside the current circle, shrink further.
-        const ang = Math.random() * Math.PI * 2
-        const shift = this.zoneRadius * 0.35
-        this.zoneCenter.x += Math.cos(ang) * shift
-        this.zoneCenter.z += Math.sin(ang) * shift
-        this.zoneTargetRadius = Math.max(60, this.zoneRadius * 0.55)
-        this.zonePhase = 'shrink'
-        this.zoneT = 14
-        this.events.message('자기장 수축 시작!', 'warn')
-      }
-    }
-    // Wall visuals follow the circle.
-    const cy = this.player.position.y + 30
-    this.zoneWall.position.set(this.zoneCenter.x, cy, this.zoneCenter.z)
-    this.zoneWall.scale.set(this.zoneRadius, 1, this.zoneRadius)
-    this.zoneWall.material.opacity = 0.16 + Math.sin(this.time * 2.2) * 0.05
-    this.zoneRing.position.set(this.zoneCenter.x, (this.world?.heightAt(this.zoneCenter.x, this.zoneCenter.z) ?? 0) + 0.4, this.zoneCenter.z)
-    this.zoneRing.rotation.x = Math.PI / 2
-    this.zoneRing.scale.setScalar(Math.max(1, this.zoneRadius))
-    // Damage outside.
-    if (this.zoneOutside && this.player.alive && this.mode === 'playing') {
-      if (!this.zoneWarned) {
-        this.zoneWarned = true
-        this.events.message('자기장 밖입니다! 안전 구역으로 이동하세요!', 'warn')
-      }
-      this.damage(0, { attacker: -1, amount: this.zoneDps * dt, source: 'fall', from: this.player.position.clone(), point: this.player.position.clone(), splash: true })
-    } else if (!this.zoneOutside) {
-      this.zoneWarned = false
-    }
-  }
+  // ─── Weather (한국 시간) / battery ─────────────────────────────────────
 
   /** 한국 시간 기준 날씨·낮/밤. 밤이면 배터리 아이템이 스폰되고 램프가 켜집니다. */
   private applyKoreanTimeWeather(): void {
@@ -1468,13 +1363,12 @@ export class Game implements CombatWorld {
   }
 
   /** Map snapshot for the M-key full map UI (landmarks + zone + player + remotes). */
-  mapSnapshot(): { size: number; landmarks: { name: string; x: number; z: number }[]; player: { x: number; z: number; yaw: number }; zone: { x: number; z: number; r: number } | null; remotes: { x: number; z: number }[]; bots: { x: number; z: number }[] } {
+  mapSnapshot(): { size: number; landmarks: { name: string; x: number; z: number }[]; player: { x: number; z: number; yaw: number }; remotes: { x: number; z: number }[]; bots: { x: number; z: number }[] } {
     const size = this.world?.size ?? this.worldParams.size
     return {
       size,
       landmarks: (this.world?.landmarks ?? []).map(l => ({ name: l.name, x: l.pos.x, z: l.pos.z })),
       player: { x: this.player.position.x, z: this.player.position.z, yaw: this.player.yaw },
-      zone: this.zoneRadius > 0 ? { x: this.zoneCenter.x, z: this.zoneCenter.z, r: this.zoneRadius } : null,
       remotes: [...this.remotePlayers.values()].map(r => ({ x: r.pos.x, z: r.pos.z })),
       bots: this.bots.filter(b => b.alive).map(b => ({ x: b.pos.x, z: b.pos.z })),
     }
@@ -2163,11 +2057,10 @@ export class Game implements CombatWorld {
     } else {
       input.consume('camera'); input.consume('scope'); input.consume('map')
     }
-    // Warzone: skyfall drop + driving + zone + battery.
+    // Warzone: skyfall drop + driving + battery.
     if (this.world) {
       this.stepDrop(dt)
       this.stepDriving(dt)
-      if (playing) this.stepZone(dt)
       this.stepBattery(dt)
       for (const v of this.vehicles) {
         if (v === this.driving) continue
@@ -2785,7 +2678,6 @@ export class Game implements CombatWorld {
       cameraMode: this.cameraMode,
       scope: this.scopeLevel,
       mapOpen: this.mapOpen,
-      zone: { active: this.zoneRadius > 0, radius: Math.round(this.zoneRadius), maxRadius: Math.round(this.zoneMaxRadius), outside: this.zoneOutside, dps: this.zoneDpsNow, nextIn: Math.max(0, Math.ceil(this.zoneT)) },
       weather: this.weatherKind,
       battery: this.battery,
       difficulty: this.difficulty,

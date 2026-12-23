@@ -452,6 +452,10 @@ async function boot(): Promise<void> {
       if (!chatHeld && !g.choosingPerk && (g.mode === 'playing' || g.mode === 'countdown') && input.consume('chat')) {
         ui.openChat()
       }
+      // N toggles voice inside the game (works under pointer lock, no click needed).
+      if (!chatHeld && !g.choosingPerk && (g.mode === 'playing' || g.mode === 'countdown') && input.consume('voice')) {
+        void toggleVoice()
+      }
       remotes?.sync(g, frameSeconds)
       if (g.mapOpen) ui.drawFullMap(g.mapSnapshot())
       g.render(alpha, frameSeconds)

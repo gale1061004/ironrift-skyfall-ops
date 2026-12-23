@@ -134,10 +134,11 @@ try {
   if (toggles.after.cam === toggles.before.cam) throw new Error('B camera toggle failed')
   if (toggles.after.scope === toggles.before.scope) throw new Error('X scope toggle failed')
   if (toggles.after.map === toggles.before.map) throw new Error('M map toggle failed')
-  if (!toggles.hud.zone || typeof toggles.hud.battery !== 'number') throw new Error('HUD warzone state missing')
+  if (toggles.hud.zone) throw new Error('zone (자기장) should be removed')
+  if (typeof toggles.hud.battery !== 'number') throw new Error('HUD warzone state missing')
   await page.waitForTimeout(600)
   await page.screenshot({ path: join(out, 'smoke-map.png') })
-  console.log(`smoke: toggles OK (cam=${toggles.after.cam} scope=${toggles.after.scope} map=${toggles.after.map}, zone=${toggles.hud.zone.active ? Math.round(toggles.hud.zone.radius) + 'm' : 'off'}, weather=${toggles.hud.weather})`)
+  console.log(`smoke: toggles OK (cam=${toggles.after.cam} scope=${toggles.after.scope} map=${toggles.after.map}, weather=${toggles.hud.weather})`)
 
   if (errors.length) throw new Error(`console/page errors:\n${errors.slice(0, 8).join('\n')}`)
   console.log('smoke: PASS')
